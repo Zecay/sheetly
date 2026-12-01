@@ -4,6 +4,8 @@ A small, fast, offline spreadsheet for Windows. It looks and feels like a modern
 ribbon tabs, a formula bar with `fx`, name box, a virtualized grid of 1,048,576 rows × 16,384 columns (A to XFD),
 sheet tabs, a status bar with Average / Count / Sum, zoom, and light and dark mode.
 
+**[Use Sheetly in your browser](https://zecay.dev/sheetly/)** (nothing to install) · **[Download for Windows](https://zecay.dev/download/sheetly/)** · More projects: [zecay.dev](https://zecay.dev)
+
 > **Early alpha (0.2.1-alpha).** Expect bugs. Please open an issue if you find one. See [CHANGELOG.md](CHANGELOG.md).
 
 Sheetly is an independent project and is not affiliated with Microsoft. It never connects to the internet and collects no data.
