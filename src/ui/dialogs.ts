@@ -100,7 +100,7 @@ export function openFormatCells(app: App, startTab: string): void {
     const f = formatValue(typeof sample === 'object' ? 1234.5 : sample, st.fmt ?? 'General').text.split('').join(' ');
     preview.textContent = f || 'AaBbCcYyZz';
     Object.assign(preview.style, {
-      fontFamily: st.font ? `"${st.font}", Calibri, sans-serif` : 'Calibri, Carlito, sans-serif',
+      fontFamily: st.font ? `"${st.font}", Calibri, Carlito, sans-serif` : 'Calibri, Carlito, "Liberation Sans", Arial, sans-serif',
       fontSize: (st.size ?? 11) * (4 / 3) + 'px',
       fontWeight: st.bold ? 'bold' : 'normal',
       fontStyle: st.italic ? 'italic' : 'normal',
@@ -116,7 +116,7 @@ export function openFormatCells(app: App, startTab: string): void {
     let cat = categoryOf(st.fmt ?? 'General');
     const list = h('div', { class: 'listbox', style: { height: '200px' } });
     const opts = h('div', {});
-    const sampleBox = h('fieldset', {}, h('legend', {}, 'Sample'), h('div', { class: 'sample', style: { minHeight: '20px', fontFamily: 'Calibri, sans-serif' } }));
+    const sampleBox = h('fieldset', {}, h('legend', {}, 'Sample'), h('div', { class: 'sample', style: { minHeight: '20px', fontFamily: 'Calibri, Carlito, "Liberation Sans", Arial, sans-serif' } }));
     const refresh = () => {
       sampleBox.querySelector('.sample')!.textContent = formatValue(typeof sample === 'object' ? 1234.5 : sample, st.fmt ?? 'General').text.split('').join(' ');
     };

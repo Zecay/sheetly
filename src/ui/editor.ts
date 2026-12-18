@@ -151,7 +151,7 @@ export class CellEditor {
   private suggIdx = 0;
   private fragStart = 0;
   private measure: CanvasRenderingContext2D;
-  fontCss = '14.67px Calibri';
+  fontCss = '14.67px Calibri, Carlito, "Liberation Sans", Arial, sans-serif';
   zoom = 1;
 
   constructor(private host: EditorHost, parent: HTMLElement) {
@@ -298,7 +298,7 @@ export class CellEditor {
         this.renderSuggest();
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.altKey && !e.ctrlKey)) {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.metaKey)) {
         e.preventDefault();
         e.stopPropagation();
         this.acceptSuggest();

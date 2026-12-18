@@ -7,6 +7,10 @@ sheet tabs, a status bar with Average / Count / Sum, zoom, and light and dark mo
 **[Use Sheetly in your browser](https://zecay.dev/sheetly/)** (nothing to install) · **[Download for Windows](https://zecay.dev/download/sheetly/)** · More projects: [zecay.dev](https://zecay.dev)
 
 > **Early alpha (0.2.1-alpha).** Expect bugs. Please open an issue if you find one. See [CHANGELOG.md](CHANGELOG.md).
+>
+> **Testing status:** the Linux and macOS builds have **not been tested** at all yet, so they may not start or may
+> behave oddly. Windows is the main platform, but it can still have bugs too, especially in newer features such as
+> the extra export formats. Reports from any platform are very welcome.
 
 Sheetly is an independent project and is not affiliated with Microsoft. It never connects to the internet and collects no data.
 Released under the [MIT license](LICENSE).
@@ -25,6 +29,9 @@ Requirements: Windows 10 or 11 with the Microsoft Edge WebView2 runtime. Windows
 If the installer says it is missing, install the "Evergreen" WebView2 runtime from Microsoft once.
 
 If you received the bare `sheetly.exe` instead, just double-click it (same SmartScreen steps). It needs no installer.
+
+**Linux and macOS (experimental, untested):** the GitHub build workflow also makes an `.AppImage` / `.deb` and a
+`.dmg`. They are not code-signed: on a Mac, right-click Sheetly > **Open** the first time. Testers are welcome (issue #2).
 
 ## What you can do
 
@@ -52,7 +59,10 @@ Charts are not included yet.
 
 ## Build it yourself
 
-Needs Node.js 18+, Rust (stable), and the Visual Studio "Desktop development with C++" workload (MSVC + Windows SDK).
+Needs Node.js 18+ and Rust (stable), plus, on Windows, the Visual Studio "Desktop development with C++" workload
+(MSVC + Windows SDK); on Linux, the WebKitGTK packages (`libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`
+on Debian/Ubuntu); on macOS, the Xcode command line tools. `.github/workflows/build.yml` builds all three: push a
+`v*` tag for a draft release, or run it by hand from the Actions tab.
 
 ```powershell
 npm install

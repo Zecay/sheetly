@@ -12,6 +12,7 @@ import {
 } from '../core/ops';
 import { fromJSON, toJSON } from '../core/serialize';
 import { readXlsx, writeXlsx } from '../core/xlsx';
+import { EXPORT_FORMATS, ExportKind, XLS_MAX_COLS, XLS_MAX_ROWS, writeHTML, writeOds, writeTSV, writeXls } from '../core/export';
 import { FErr, todaySerial, nowSerial } from '../core/values';
 import { Grid, GridHost } from './grid';
 import { Look, applyCss, clone, gridTheme, isDark, loadImage, loadLook, mix, palette, preset, saveLook } from './theme';
@@ -20,6 +21,7 @@ import { Studio } from './studio';
 import { appMark, icon } from './icons';
 import { h, messageBox, openDialog, promptBox, showMenu, showMenuBelow, showColorMenu, MenuItem, toast, closeMenus } from './dom';
 import * as fs from './fsapi';
+import { isMac } from './platform';
 import { Ribbon } from './ribbon';
 import * as dlg from './dialogs';
 import { Backstage } from './backstage';
@@ -127,6 +129,10 @@ export class App implements GridHost {
     this.initStatusZoom();
     this.initWindowControls();
     window.setInterval(() => this.autosave(), 60000);
+    // Phones kill background tabs without warning: keep a recovery copy when the page is hidden.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') void this.autosave();
+    });
     (window as any).sheetly = this; // handy for debugging
   }
 
@@ -293,7 +299,7 @@ export class App implements GridHost {
   editorFont(r: number, c: number): { css: string } {
     const st = this.wb.styleOf(this.sheet.get(r, c)?.s);
     const px = (st.size ?? 11) * (4 / 3) * this.grid.zoom;
-    return { css: `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px ${st.font ? `"${st.font}", ` : ''}Calibri, Carlito, "Segoe UI", Arial, sans-serif` };
+    return { css: `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px ${st.font ? `"${st.font}", ` : ''}Calibri, Carlito, "Segoe UI", "Helvetica Neue", "Liberation Sans", Arial, sans-serif` };
   }
   editorText(r: number, c: number): string {
     const cell = this.sheet.get(r, c);
@@ -377,7 +383,10 @@ export class App implements GridHost {
     // clicking blank chrome returns focus to the grid
     this.el.sheetTabs.addEventListener('mousedown', () => {});
     window.addEventListener('beforeunload', (e) => {
-      if (this.doc.dirty && !fs.isTauri) e.preventDefault();
+      if (this.doc.dirty && !fs.isTauri) {
+        e.preventDefault();
+        e.returnValue = ''; // some browsers only show the prompt when this is set
+      }
     });
   }
 
@@ -475,7 +484,7 @@ export class App implements GridHost {
       return true;
     }
     switch (lk) {
-      case 'z': return this.do('undo');
+      case 'z': return this.do(shift ? 'redo' : 'undo'); // Shift+Cmd+Z is redo on a Mac
       case 'y': return this.do('redo');
       // Ctrl+C / X / V are left to the browser so the native copy/cut/paste events fire (no clipboard permission prompt)
       case 'b': return this.do('bold');
@@ -688,8 +697,11 @@ export class App implements GridHost {
     close.innerHTML = icon('close', 14);
     if (!fs.isTauri) {
       (document.querySelector('.tb-ctrl') as HTMLElement).style.display = 'none';
+      await this.checkRecovery(); // browser: offer the autosave kept in IndexedDB
       return;
     }
+    // macOS keeps its own window buttons (traffic lights, see tauri.macos.conf.json): hide ours and leave room for them.
+    if (isMac) document.body.classList.add('os-mac');
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     const win = getCurrentWindow();
     min.addEventListener('click', () => void win.minimize());
@@ -711,6 +723,14 @@ export class App implements GridHost {
     });
     // "Open with Sheetly"
     // recovery is checked first so a later autosave cannot overwrite recovery.json
+    // macOS sends files opened from Finder as an event, also while Sheetly is already running.
+    if (isMac) {
+      const { listen } = await import('@tauri-apps/api/event');
+      void listen('open-file', async () => {
+        const f = await fs.cliFile();
+        if (f && (await this.confirmDiscard())) await this.openPath(f, true);
+      });
+    }
     const p = await fs.cliFile();
     const recovered = await this.checkRecovery();
     if (p && (!recovered || (await this.confirmDiscard()))) await this.openPath(p, true);
@@ -1815,10 +1835,47 @@ export class App implements GridHost {
       fs.pushRecent(path);
       await fs.dataDelete('recovery.json');
       this.updateTitle();
-      toast('Saved ' + this.doc.name);
+      toast((fs.savesInPlace ? 'Saved ' : 'Downloaded ') + this.doc.name);
       return true;
     } catch (err) {
       await messageBox('Sheetly', `Sheetly couldn't save the file.\n\n${(err as Error).message ?? err}`);
+      return false;
+    }
+  }
+
+  /** Write a copy in an export-only format. The open document keeps its own file and format. */
+  async exportAs(kind: ExportKind): Promise<boolean> {
+    const info = EXPORT_FORMATS[kind];
+    if (this.grid.editor.active) this.grid.commitEdit('none');
+    if (info.sheets === 'active' && this.wb.sheets.length > 1) {
+      const r = await messageBox('Sheetly', `${info.name} files hold one sheet.\n\nOnly the active sheet will be exported. Do you want to continue?`, ['Export', 'Cancel']);
+      if (r !== 'Export') return false;
+    }
+    if (kind === 'xls') {
+      const big = this.wb.sheets.some((s) => {
+        const u = s.usedRect();
+        return !!u && (u.r2 >= XLS_MAX_ROWS || u.c2 >= XLS_MAX_COLS);
+      });
+      if (big) {
+        const r = await messageBox('Sheetly', `Excel 97-2003 files hold at most ${XLS_MAX_ROWS.toLocaleString()} rows and ${XLS_MAX_COLS} columns.\n\nData outside that area will be left out. Do you want to continue?`, ['Export', 'Cancel']);
+        if (r !== 'Export') return false;
+      }
+    }
+    const base = this.doc.name.replace(/\.[^.]+$/, '');
+    let path = await fs.pickSave(`${base}.${kind}`, [{ name: info.name, extensions: [kind] }]);
+    if (!path) return false;
+    if (fs.ext(path) !== kind) path += '.' + kind;
+    try {
+      let bytes: Uint8Array;
+      if (kind === 'tsv') bytes = new TextEncoder().encode(writeTSV(this.wb, this.sheet));
+      else if (kind === 'html') bytes = new TextEncoder().encode(writeHTML(this.wb, base));
+      else if (kind === 'ods') bytes = writeOds(this.wb);
+      else bytes = writeXls(this.wb);
+      await fs.writeBytes(path, bytes);
+      toast('Exported ' + fs.baseName(path));
+      return true;
+    } catch (err) {
+      await messageBox('Sheetly', `Sheetly couldn't export the file.\n\n${(err as Error).message ?? err}`);
       return false;
     }
   }

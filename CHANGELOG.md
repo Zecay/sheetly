@@ -3,6 +3,15 @@
 All notable changes to Sheetly are listed here, newest first.
 Sheetly is in early **alpha**: expect bugs, and please report them in the GitHub issues.
 
+## Unreleased
+
+Added:
+
+- File > Export can now write Text (Tab delimited) `.tsv`, Web Page `.html`, OpenDocument Spreadsheet `.ods` and Excel 97-2003 `.xls`, in the desktop app and the browser version. `.xls` keeps values and formatting; formulas are saved as their results. Exporting does not change the file you are working on.
+- The browser version works with touch on phones and tablets: tap to select, swipe to scroll, pinch to zoom, double tap to edit, long press for the right-click menu, and a fold-away ribbon on small screens. Your work is also kept when you switch away from the browser tab.
+- Groundwork for Linux and macOS: an automatic build for Windows, Linux (`.AppImage`, `.deb`) and macOS (`.dmg`). On a Mac, Sheetly uses the system window buttons, shows shortcuts as ⌘ keys, uses Cmd+click to add to a selection and Option-drag to copy cells, and opens files double-clicked in Finder. Fonts fall back to look-alikes where Calibri or Segoe UI are not installed. These builds have not been tested on Linux or macOS yet.
+- Shift+Ctrl+Z (Shift+Cmd+Z on a Mac) also redoes.
+
 ## 0.2.1-alpha
 
 Fixed:

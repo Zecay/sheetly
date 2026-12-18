@@ -1,5 +1,6 @@
 // Small DOM helpers: element builder, popup menus, modal dialogs, colour picker.
 import { icon } from './icons';
+import { keyLabel } from './platform';
 
 type Child = Node | string | null | undefined | false;
 
@@ -88,7 +89,7 @@ function buildMenu(items: MenuItem[], depth: number): HTMLElement {
       { class: 'menu-item' + (it.disabled ? ' disabled' : ''), role: 'menuitem' },
       h('span', { class: 'mi-icon', html: it.checked ? icon('check', 14) : it.icon ? icon(it.icon, 16) : '' }),
       h('span', { class: 'mi-label' }, it.label ?? ''),
-      h('span', { class: 'mi-key' }, it.shortcut ?? ''),
+      h('span', { class: 'mi-key' }, keyLabel(it.shortcut ?? '')),
       it.submenu ? h('span', { class: 'mi-arrow', html: icon('right', 10) }) : null,
     );
     if (it.submenu) {

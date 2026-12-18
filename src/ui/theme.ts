@@ -34,9 +34,9 @@ export const FONTS: [string, string][] = [
   ['tahoma', 'Tahoma'], ['trebuchet', 'Trebuchet MS'], ['georgia', 'Georgia'], ['cambria', 'Cambria'], ['consolas', 'Consolas'], ['cascadia', 'Cascadia Code'],
 ];
 const FONT_CSS: Record<string, string> = {
-  segoe: "'Segoe UI', system-ui, Arial, sans-serif", variable: "'Segoe UI Variable Text', 'Segoe UI', sans-serif", calibri: "Calibri, Carlito, 'Segoe UI', sans-serif",
+  segoe: "'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Ubuntu, Cantarell, 'Noto Sans', Arial, sans-serif", variable: "'Segoe UI Variable Text', 'Segoe UI', sans-serif", calibri: "Calibri, Carlito, 'Segoe UI', sans-serif",
   arial: 'Arial, sans-serif', verdana: 'Verdana, sans-serif', tahoma: 'Tahoma, sans-serif', trebuchet: "'Trebuchet MS', sans-serif",
-  georgia: 'Georgia, serif', cambria: 'Cambria, Georgia, serif', consolas: 'Consolas, monospace', cascadia: "'Cascadia Code', Consolas, monospace",
+  georgia: 'Georgia, serif', cambria: 'Cambria, Georgia, serif', consolas: "Consolas, Menlo, 'DejaVu Sans Mono', monospace", cascadia: "'Cascadia Code', Consolas, Menlo, 'DejaVu Sans Mono', monospace",
 };
 
 // ---------------- colour helpers ----------------

@@ -6,6 +6,7 @@ import { Cell, Sheet, Workbook } from '../core/model';
 import { FErr, Value } from '../core/values';
 import { currentRegion } from '../core/ops';
 import { CellEditor, EditorHost, RefSpan, refSpans } from './editor';
+import { addKey, copyDragKey, isMac } from './platform';
 
 export interface Theme {
   bg: string;
@@ -70,9 +71,25 @@ interface Seg {
   s: number; // size (px)
 }
 
+/** One finger gesture on the grid (see Grid.bindTouch). */
+interface TouchState {
+  mode: 'pending' | 'pan' | 'held' | 'drag' | 'pinch' | 'done';
+  id: number;
+  x0: number;
+  y0: number;
+  x: number;
+  y: number;
+  lastT: number;
+  vx: number;
+  vy: number;
+  lock: 'x' | 'y' | null;
+  timer: number;
+  pinch?: { d0: number; z0: number; mx: number; my: number };
+}
+
 const ROW_HDR_MIN = 34;
 const HDR_H = 20;
-const DEFAULT_FONT = 'Calibri, Carlito, "Segoe UI", Arial, sans-serif';
+const DEFAULT_FONT = 'Calibri, Carlito, "Segoe UI", "Helvetica Neue", "Liberation Sans", Arial, sans-serif';
 
 type Drag =
   | { kind: 'select'; anchor: { r: number; c: number }; ctrl: boolean }
@@ -526,6 +543,11 @@ export class Grid {
       this.raf = 0;
       this.render();
     } else this.invalidate();
+    // a phone keyboard opening shrinks the grid: keep the cell being edited on screen
+    if (this.editor.active) {
+      this.scrollIntoView(this.editor.r, this.editor.c);
+      this.editor.layout();
+    }
     this.host.viewChanged();
   }
 
@@ -1048,7 +1070,7 @@ export class Grid {
     const hh = this.hh;
     const z = Math.max(0.6, Math.min(this.zoom, 2));
     const fontPx = 11 * (4 / 3) * 0.95 * z;
-    const font = `${fontPx}px "Segoe UI", Calibri, Arial, sans-serif`;
+    const font = `${fontPx}px "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Ubuntu, "Noto Sans", Arial, sans-serif`;
     // selection sets
     const colSel = (c: number) => this.ranges.some((r) => c >= r.c1 && c <= r.c2);
     const rowSel = (r: number) => this.ranges.some((rg) => r >= rg.r1 && r <= rg.r2);
@@ -1231,11 +1253,235 @@ export class Grid {
     area.addEventListener('contextmenu', (e) => this.onContext(e));
     area.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     this.bindScrollbars();
+    this.bindTouch();
+  }
+
+  // ------------------------------------------------------------------ touch
+  // Phones and tablets. Swipe scrolls (with momentum), two fingers pinch-zoom, tap selects,
+  // tapping the selected cell again (or a double tap) edits it, a long press opens the context
+  // menu on release, and long press + drag selects a range. Dragging the fill handle fills.
+  private touch: TouchState | null = null;
+  private lastTap = { t: 0, x: 0, y: 0 };
+  private fling = 0;
+  private lastTouchT = 0;
+  private synthMenu = false;
+
+  private bindTouch(): void {
+    const opts: AddEventListenerOptions = { passive: false };
+    this.area.addEventListener('touchstart', (e) => this.onTouchStart(e), opts);
+    this.area.addEventListener('touchmove', (e) => this.onTouchMove(e), opts);
+    this.area.addEventListener('touchend', (e) => this.onTouchEnd(e, false), opts);
+    this.area.addEventListener('touchcancel', (e) => this.onTouchEnd(e, true), opts);
+  }
+
+  private synth(type: string, x: number, y: number, target: EventTarget = this.area): void {
+    target.dispatchEvent(new MouseEvent(type, { clientX: x, clientY: y, button: type === 'contextmenu' ? 2 : 0, buttons: type === 'mouseup' ? 0 : 1, bubbles: true, cancelable: true, view: window }));
+  }
+
+  private touchLocal(x: number, y: number): { x: number; y: number } {
+    const r = this.area.getBoundingClientRect();
+    return { x: x - r.left, y: y - r.top };
+  }
+
+  private stopFling(): void {
+    if (this.fling) cancelAnimationFrame(this.fling);
+    this.fling = 0;
+  }
+
+  private onTouchStart(e: TouchEvent): void {
+    this.lastTouchT = Date.now();
+    if ((e.target as HTMLElement).closest('.cell-editor')) return; // let the text box place the caret
+    e.preventDefault(); // no emulated mouse events, no browser zoom or scroll
+    this.stopFling();
+    const t = this.touch;
+    if (e.touches.length >= 2) {
+      if (t) {
+        clearTimeout(t.timer);
+        if (t.mode === 'drag') this.synth('mouseup', t.x, t.y, window);
+      }
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const mid = this.touchLocal((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      this.touch = {
+        mode: 'pinch', id: a.identifier, x0: a.clientX, y0: a.clientY, x: a.clientX, y: a.clientY, lastT: 0, vx: 0, vy: 0, lock: null, timer: 0,
+        pinch: { d0: Math.max(10, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)), z0: this.zoom, mx: mid.x, my: mid.y },
+      };
+      return;
+    }
+    if (t) return; // a finger is already down
+    const p = e.touches[0];
+    const cur: TouchState = { mode: 'pending', id: p.identifier, x0: p.clientX, y0: p.clientY, x: p.clientX, y: p.clientY, lastT: performance.now(), vx: 0, vy: 0, lock: null, timer: 0 };
+    this.touch = cur;
+    // fill handle: drag it with a finger-sized target
+    const loc = this.touchLocal(p.clientX, p.clientY);
+    const rg = this.range;
+    if (!this.editor.active && rg.r2 < MAX_ROWS - 1 && rg.c2 < MAX_COLS - 1) {
+      const px = this.rectPx(rg);
+      if (Math.abs(loc.x - (px.x + px.w)) <= 14 && Math.abs(loc.y - (px.y + px.h)) <= 14) {
+        cur.mode = 'drag';
+        this.mouse = loc;
+        this.drag = { kind: 'fill', src: { ...rg } };
+        this.startDragListeners();
+        return;
+      }
+    }
+    cur.timer = window.setTimeout(() => {
+      if (this.touch === cur && cur.mode === 'pending') {
+        cur.mode = 'held';
+        navigator.vibrate?.(10);
+      }
+    }, 450);
+  }
+
+  private onTouchMove(e: TouchEvent): void {
+    const t = this.touch;
+    if (!t) return;
+    e.preventDefault();
+    if (t.mode === 'pinch' && t.pinch) {
+      if (e.touches.length < 2) return;
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const mid = this.touchLocal((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      // keep the sheet point under the fingers in place while zooming
+      const z = this.zoom;
+      const wx = this.sheet.scrollX + (mid.x - this.hw) / z;
+      const wy = this.sheet.scrollY + (mid.y - this.hh) / z;
+      this.setZoom(t.pinch.z0 * (d / t.pinch.d0));
+      const z2 = this.zoom;
+      this.sheet.scrollX = wx - (mid.x - this.hw) / z2 - (mid.x - t.pinch.mx) / z2;
+      this.sheet.scrollY = wy - (mid.y - this.hh) / z2 - (mid.y - t.pinch.my) / z2;
+      t.pinch.mx = mid.x;
+      t.pinch.my = mid.y;
+      this.clampScroll();
+      this.invalidate();
+      if (this.editor.active) this.editor.layout();
+      return;
+    }
+    const p = Array.from(e.touches).find((q) => q.identifier === t.id);
+    if (!p || t.mode === 'done') return;
+    const moved = Math.hypot(p.clientX - t.x0, p.clientY - t.y0) > 8;
+    if (t.mode === 'pending' && moved) {
+      clearTimeout(t.timer);
+      t.mode = 'pan';
+      const dx = Math.abs(p.clientX - t.x0);
+      const dy = Math.abs(p.clientY - t.y0);
+      t.lock = dx > dy * 2 ? 'x' : dy > dx * 2 ? 'y' : null;
+    } else if (t.mode === 'held' && moved) {
+      // long press, then drag: select cells, columns or rows
+      const loc = this.touchLocal(t.x0, t.y0);
+      const h = this.hit(loc.x, loc.y);
+      this.mouse = loc;
+      if (h.zone === 'cell') {
+        this.select(h.r, h.c);
+        this.drag = { kind: 'select', anchor: { r: h.r, c: h.c }, ctrl: false };
+      } else if (h.zone === 'colHeader') {
+        this.selectCols(h.c, h.c);
+        this.drag = { kind: 'col', anchor: h.c, ctrl: false };
+      } else if (h.zone === 'rowHeader') {
+        this.selectRows(h.r, h.r);
+        this.drag = { kind: 'row', anchor: h.r, ctrl: false };
+      } else {
+        t.mode = 'done';
+        return;
+      }
+      t.mode = 'drag';
+      this.startDragListeners();
+    }
+    if (t.mode === 'pan') {
+      const now = performance.now();
+      const dt = Math.max(1, now - t.lastT);
+      let dx = p.clientX - t.x;
+      let dy = p.clientY - t.y;
+      if (t.lock === 'x') dy = 0;
+      if (t.lock === 'y') dx = 0;
+      this.scrollBy(-dx, -dy);
+      t.vx = t.vx * 0.6 + (dx / dt) * 0.4;
+      t.vy = t.vy * 0.6 + (dy / dt) * 0.4;
+      t.lastT = now;
+    } else if (t.mode === 'drag') this.synth('mousemove', p.clientX, p.clientY, window);
+    t.x = p.clientX;
+    t.y = p.clientY;
+  }
+
+  private onTouchEnd(e: TouchEvent, cancel: boolean): void {
+    const t = this.touch;
+    if (!t) return;
+    if (e.cancelable) e.preventDefault(); // no emulated click
+    if (e.touches.length > 0) {
+      // one finger of a pinch lifted: ignore the rest of this gesture
+      if (t.mode === 'pinch') t.mode = 'done';
+      return;
+    }
+    clearTimeout(t.timer);
+    this.touch = null;
+    if (cancel) {
+      if (t.mode === 'drag') this.synth('mouseup', t.x, t.y, window);
+      return;
+    }
+    switch (t.mode) {
+      case 'pending':
+        this.tap(t.x0, t.y0);
+        break;
+      case 'held':
+        // long press without moving: context menu
+        this.synthMenu = true;
+        try {
+          this.synth('contextmenu', t.x0, t.y0);
+        } finally {
+          this.synthMenu = false;
+        }
+        break;
+      case 'drag':
+        this.synth('mouseup', t.x, t.y, window);
+        break;
+      case 'pan':
+        if (performance.now() - t.lastT < 80) this.startFling(t.vx, t.vy);
+        break;
+    }
+  }
+
+  private tap(x: number, y: number): void {
+    const loc = this.touchLocal(x, y);
+    const h = this.hit(loc.x, loc.y);
+    const now = Date.now();
+    const double = now - this.lastTap.t < 350 && Math.hypot(x - this.lastTap.x, y - this.lastTap.y) < 24;
+    this.lastTap = { t: double ? 0 : now, x, y };
+    let again = false;
+    if (h.zone === 'cell' && !this.editor.active && this.ranges.length === 1) {
+      const m = this.expandForMerges({ r1: h.r, c1: h.c, r2: h.r, c2: h.c });
+      const rg = this.range;
+      again = rg.r1 === m.r1 && rg.c1 === m.c1 && rg.r2 === m.r2 && rg.c2 === m.c2;
+    }
+    this.synth('mousedown', x, y);
+    this.synth('mouseup', x, y, window);
+    // editing focuses the cell's text box inside this touch, so the phone keyboard opens
+    if (h.zone === 'cell' && h.filterCol === null && !this.editor.active && (again || double)) this.beginEdit('edit');
+  }
+
+  private startFling(vx: number, vy: number): void {
+    this.stopFling();
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(48, now - last);
+      last = now;
+      const k = Math.pow(0.996, dt);
+      vx *= k;
+      vy *= k;
+      if (Math.abs(vx) < 0.03 && Math.abs(vy) < 0.03) {
+        this.fling = 0;
+        return;
+      }
+      this.scrollBy(-vx * dt, -vy * dt);
+      this.fling = requestAnimationFrame(step);
+    };
+    this.fling = requestAnimationFrame(step);
   }
 
   private onWheel(e: WheelEvent): void {
     e.preventDefault();
-    if (e.ctrlKey) {
+    // Ctrl+wheel, and a trackpad pinch (browsers report it as Ctrl+wheel); Cmd+wheel on a Mac
+    if (e.ctrlKey || (isMac && e.metaKey)) {
       this.setZoom(this.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
       return;
     }
@@ -1254,6 +1500,8 @@ export class Grid {
 
   private onContext(e: MouseEvent): void {
     e.preventDefault();
+    // a phone's own long-press menu event: the touch code opens the menu itself on release
+    if (!this.synthMenu && Date.now() - this.lastTouchT < 1500) return;
     const p = this.local(e);
     const h = this.hit(p.x, p.y);
     if (h.zone === 'cell') {
@@ -1335,13 +1583,13 @@ export class Grid {
         return;
       }
       if (e.shiftKey) this.selectCols(this.anchor.c, h.c);
-      else if (e.ctrlKey || e.metaKey) {
+      else if (addKey(e)) {
         this.ranges.push(normRect(0, h.c, MAX_ROWS - 1, h.c));
         this.active = { r: this.active.r, c: h.c };
         this.invalidate();
         this.host.selectionChanged();
       } else this.selectCols(h.c, h.c);
-      this.drag = { kind: 'col', anchor: e.shiftKey ? this.anchor.c : h.c, ctrl: e.ctrlKey };
+      this.drag = { kind: 'col', anchor: e.shiftKey ? this.anchor.c : h.c, ctrl: addKey(e) };
       this.startDragListeners();
       return;
     }
@@ -1353,13 +1601,13 @@ export class Grid {
         return;
       }
       if (e.shiftKey) this.selectRows(this.anchor.r, h.r);
-      else if (e.ctrlKey || e.metaKey) {
+      else if (addKey(e)) {
         this.ranges.push(normRect(h.r, 0, h.r, MAX_COLS - 1));
         this.active = { r: h.r, c: this.active.c };
         this.invalidate();
         this.host.selectionChanged();
       } else this.selectRows(h.r, h.r);
-      this.drag = { kind: 'row', anchor: e.shiftKey ? this.anchor.r : h.r, ctrl: e.ctrlKey };
+      this.drag = { kind: 'row', anchor: e.shiftKey ? this.anchor.r : h.r, ctrl: addKey(e) };
       this.startDragListeners();
       return;
     }
@@ -1382,7 +1630,7 @@ export class Grid {
     }
     if (e.shiftKey) {
       this.select(this.anchor.r, this.anchor.c, h.r, h.c, true);
-    } else if (e.ctrlKey || e.metaKey) {
+    } else if (addKey(e)) {
       const m = this.expandForMerges({ r1: h.r, c1: h.c, r2: h.r, c2: h.c });
       this.ranges.push(m);
       this.active = { r: h.r, c: h.c };
@@ -1393,7 +1641,7 @@ export class Grid {
     } else {
       this.select(h.r, h.c);
     }
-    this.drag = { kind: 'select', anchor: e.shiftKey ? { ...this.anchor } : { r: h.r, c: h.c }, ctrl: e.ctrlKey };
+    this.drag = { kind: 'select', anchor: e.shiftKey ? { ...this.anchor } : { r: h.r, c: h.c }, ctrl: addKey(e) };
     this.startDragListeners();
   }
 
@@ -1574,7 +1822,7 @@ export class Grid {
       }
       case 'move': {
         if (!preview) break;
-        if (preview.r1 !== d.src.r1 || preview.c1 !== d.src.c1) this.host.moveDone(d.src, preview.r1, preview.c1, e.ctrlKey);
+        if (preview.r1 !== d.src.r1 || preview.c1 !== d.src.c1) this.host.moveDone(d.src, preview.r1, preview.c1, copyDragKey(e));
         break;
       }
       case 'select':
@@ -1647,17 +1895,21 @@ export class Grid {
   // ------------------------------------------------------------------ scrollbars
   private bindScrollbars(): void {
     const drag = (thumb: HTMLElement, vertical: boolean) => {
-      thumb.addEventListener('mousedown', (e) => {
+      thumb.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus where it is
+      // pointer events: works with a mouse, a pen and a finger
+      thumb.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
         const ext = (this as any)._ext;
         if (!ext) return;
+        this.stopFling();
         const startPos = vertical ? e.clientY : e.clientX;
         const startScroll = vertical ? this.sheet.scrollY : this.sheet.scrollX;
         const extent = vertical ? ext.extentY : ext.extentX;
         const view = vertical ? ext.vh : ext.vw;
         const track = vertical ? ext.vTrack - ext.vSize : ext.hTrack - ext.hSize;
-        const move = (ev: MouseEvent) => {
+        const move = (ev: PointerEvent) => {
           const d = (vertical ? ev.clientY : ev.clientX) - startPos;
           const v = startScroll + (d / Math.max(1, track)) * (extent - view);
           if (vertical) this.sheet.scrollY = v;
@@ -1667,18 +1919,21 @@ export class Grid {
           if (this.editor.active) this.editor.layout();
         };
         const up = () => {
-          window.removeEventListener('mousemove', move);
-          window.removeEventListener('mouseup', up);
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+          window.removeEventListener('pointercancel', up);
         };
-        window.addEventListener('mousemove', move);
-        window.addEventListener('mouseup', up);
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);
       });
     };
     drag(this.vthumb, true);
     drag(this.hthumb, false);
     const track = (el: HTMLElement, vertical: boolean) => {
-      el.addEventListener('mousedown', (e) => {
-        if (e.target !== el) return;
+      el.addEventListener('mousedown', (e) => e.preventDefault());
+      el.addEventListener('pointerdown', (e) => {
+        if (e.target !== el || e.button !== 0) return;
         e.preventDefault();
         const r = el.getBoundingClientRect();
         const th = (vertical ? this.vthumb : this.hthumb).getBoundingClientRect();
@@ -2101,7 +2356,7 @@ export class Grid {
       this.commitEdit(e.shiftKey ? 'left' : 'right');
       return true;
     }
-    if (ed.mode !== 'edit' && (k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight') && !e.ctrlKey) {
+    if (ed.mode !== 'edit' && (k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight') && !e.ctrlKey && !e.metaKey) {
       // enter / point mode: arrows commit (or point into a formula)
       if (ed.text.startsWith('=') && ed.canPoint()) {
         const base = ed.mode === 'point' && this.pointCursor ? this.pointCursor : { r: this.active.r, c: this.active.c };

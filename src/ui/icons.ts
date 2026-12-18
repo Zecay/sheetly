@@ -1,7 +1,7 @@
 // Original line icons (24x24 grid). `a` marks accent-coloured parts via CSS class.
 const P = (d: string, cls = '') => `<path d="${d}"${cls ? ` class="${cls}"` : ''}/>`;
 const R = (x: number, y: number, w: number, h: number, cls = '', rx = 0) => `<rect x="${x}" y="${y}" width="${w}" height="${h}"${rx ? ` rx="${rx}"` : ''}${cls ? ` class="${cls}"` : ''}/>`;
-const T = (x: number, y: number, s: string, size = 12, cls = '') => `<text x="${x}" y="${y}" font-size="${size}" font-family="Segoe UI, Arial" font-weight="600"${cls ? ` class="${cls}"` : ''} stroke="none" fill="currentColor">${s}</text>`;
+const T = (x: number, y: number, s: string, size = 12, cls = '') => `<text x="${x}" y="${y}" font-size="${size}" font-family="Segoe UI, system-ui, -apple-system, Helvetica Neue, Arial, sans-serif" font-weight="600"${cls ? ` class="${cls}"` : ''} stroke="none" fill="currentColor">${s}</text>`;
 
 // Border pictograms: faint dotted guide square (+ optional cross) with the relevant edges drawn bold (`bk`) or heavy (`bh`).
 const BX = { t: 'M4 4h16', b: 'M4 20h16', l: 'M4 4v16', r: 'M20 4v16', h: 'M4 12h16', v: 'M12 4v16' };

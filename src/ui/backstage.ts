@@ -1,8 +1,10 @@
 // The File menu ("backstage").
 import { h } from './dom';
 import { icon } from './icons';
-import { loadRecent, removeRecent } from './fsapi';
+import { isTauri, loadRecent, removeRecent } from './fsapi';
+import { pdfPrinter } from './platform';
 import type { App } from './app';
+import { EXPORT_FORMATS, type ExportKind } from '../core/export';
 
 export class Backstage {
   private el = document.getElementById('backstage')!;
@@ -129,7 +131,7 @@ export class Backstage {
           });
           box.append(row);
         }
-        main.append(box);
+        if (isTauri) main.append(box);
         break;
       }
       case 'saveAs':
@@ -144,11 +146,14 @@ export class Backstage {
         main.append(
           h('h1', {}, 'Export'),
           this.card('exportIcon', 'Export as CSV', 'Save the active sheet as a .csv file.', () => { this.hide(); void a.saveAs('csv'); }),
-          this.card('pdf', 'Create PDF', 'Choose "Microsoft Print to PDF" in the print dialog.', () => doRun('exportPdf')),
+          ...(Object.keys(EXPORT_FORMATS) as ExportKind[]).map((k) =>
+            this.card('exportIcon', `${EXPORT_FORMATS[k].name} (.${k})`, EXPORT_FORMATS[k].desc, () => { this.hide(); void a.exportAs(k); }),
+          ),
+          this.card('pdf', 'Create PDF', isTauri ? `Choose "${pdfPrinter}" in the print dialog.` : 'Choose "Save as PDF" in the print dialog.', () => doRun('exportPdf')),
         );
         break;
       case 'print':
-        main.append(h('h1', {}, 'Print'), this.card('print', 'Print the active sheet', 'Opens the print dialog. Choose "Microsoft Print to PDF" to save a PDF.', () => doRun('print')));
+        main.append(h('h1', {}, 'Print'), this.card('print', 'Print the active sheet', isTauri ? `Opens the print dialog. Choose "${pdfPrinter}" to save a PDF.` : 'Opens the print dialog. Choose "Save as PDF" as the destination to save a PDF.', () => doRun('print')));
         break;
       case 'options': {
         main.append(

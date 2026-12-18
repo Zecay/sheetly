@@ -3,8 +3,13 @@ import { FUNCS } from '../core/eval';
 import { FMT_ACCOUNTING, FMT_CURRENCY } from '../core/numfmt';
 import { MenuItem, h, showColorMenu, showMenuBelow } from './dom';
 import { icon } from './icons';
+import { hasFilePicker, isTauri } from './fsapi';
+import { keyLabel, pdfPrinter } from './platform';
 import type { App } from './app';
 import { CELL_STYLES } from './app';
+
+/** Phone-sized screen (matches the max-width: 760px rules in style.css). */
+const compactScreen = () => window.matchMedia('(max-width: 760px)').matches;
 
 type Tip = [string, string, string?];
 
@@ -66,9 +71,14 @@ export class Ribbon {
       q.append(b);
       return b;
     };
-    mk('save', 'save', 'Save (Ctrl+S)', () => this.app.run('save'));
-    mk('undo', 'undo', 'Undo (Ctrl+Z)', () => this.app.run('undo'));
-    mk('redo', 'redo', 'Redo (Ctrl+Y)', () => this.app.run('redo'));
+    // Browsers reserve Ctrl+N, so the web build gets visible New and Open buttons.
+    if (!isTauri) {
+      mk('newDoc', 'new', 'New workbook', () => this.app.run('new'));
+      mk('open', 'open', `Open (${keyLabel('Ctrl+O')})`, () => this.app.run('open'));
+    }
+    mk('save', 'save', isTauri || hasFilePicker ? `Save (${keyLabel('Ctrl+S')})` : `Save a copy (downloads the file) (${keyLabel('Ctrl+S')})`, () => this.app.run('save'));
+    mk('undo', 'undo', `Undo (${keyLabel('Ctrl+Z')})`, () => this.app.run('undo'));
+    mk('redo', 'redo', `Redo (${keyLabel('Ctrl+Y')})`, () => this.app.run('redo'));
   }
 
   private buildTabs(): void {
@@ -80,11 +90,24 @@ export class Ribbon {
     for (const [id, label] of names) {
       const b = h('button', { type: 'button', role: 'tab' }, label);
       b.addEventListener('mousedown', (e) => e.preventDefault());
-      b.addEventListener('click', () => this.show(id));
+      b.addEventListener('click', () => {
+        // small screens: the ribbon folds away; tapping the open tab again closes it
+        if (compactScreen() && this.current === id && !document.body.classList.contains('rb-closed')) {
+          document.body.classList.add('rb-closed');
+          return;
+        }
+        document.body.classList.remove('rb-closed');
+        this.show(id);
+      });
       tabs.append(b);
       this.tabButtons.set(id, b);
       this.panels.set(id, this.buildPanel(id));
     }
+    if (compactScreen()) document.body.classList.add('rb-closed');
+    // touching the sheet folds the ribbon away again on small screens
+    document.getElementById('gridwrap')?.addEventListener('touchstart', () => {
+      if (compactScreen()) document.body.classList.add('rb-closed');
+    }, { passive: true });
   }
 
   private buildSearch(): void {
@@ -130,7 +153,7 @@ export class Ribbon {
         if (!el) return;
         this.tipTimer = window.setTimeout(() => {
           const t = JSON.parse(el.dataset.tip!) as Tip;
-          this.tip.innerHTML = `<b>${t[0]}${t[2] ? ` <span class="k">(${t[2]})</span>` : ''}</b>${t[1]}`;
+          this.tip.innerHTML = `<b>${t[0]}${t[2] ? ` <span class="k">(${keyLabel(t[2])})</span>` : ''}</b>${t[1]}`;
           const r = el.getBoundingClientRect();
           this.tip.style.display = 'block';
           this.tip.style.left = Math.min(window.innerWidth - 270, Math.max(4, r.left)) + 'px';
@@ -652,7 +675,7 @@ export class Ribbon {
         ),
       ]),
       this.group('Print', [
-        this.large({ icon: 'pdf', label: 'Print / PDF', tip: ['Print', 'Print the active sheet, or choose "Microsoft Print to PDF" to save it as a PDF.', 'Ctrl+P'], cmd: () => a.run('print') }),
+        this.large({ icon: 'pdf', label: 'Print / PDF', tip: ['Print', `Print the active sheet, or choose "${isTauri ? pdfPrinter : 'Save as PDF'}" to save it as a PDF.`, 'Ctrl+P'], cmd: () => a.run('print') }),
       ]),
     ];
   }

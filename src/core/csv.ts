@@ -84,7 +84,8 @@ export function readCSV(text: string): Workbook {
   return wb;
 }
 
-export function writeCSV(wb: Workbook, sheet: Sheet): string {
+/** The sheet as delimited text: ',' for .csv, '\t' for .tsv. */
+export function writeCSV(wb: Workbook, sheet: Sheet, delim = ','): string {
   const used = sheet.usedRect();
   if (!used) return '';
   const lines: string[] = [];
@@ -92,9 +93,9 @@ export function writeCSV(wb: Workbook, sheet: Sheet): string {
     const parts: string[] = [];
     for (let c = 0; c <= used.c2; c++) {
       const s = displayText(wb, sheet.get(r, c));
-      parts.push(/[",\r\n]/.test(s) || /^\s|\s$/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s);
+      parts.push(/["\r\n]/.test(s) || s.includes(delim) || (delim === ',' && /^\s|\s$/.test(s)) ? '"' + s.replace(/"/g, '""') + '"' : s);
     }
-    lines.push(parts.join(','));
+    lines.push(parts.join(delim));
   }
   return '﻿' + lines.join('\r\n') + '\r\n';
 }

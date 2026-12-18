@@ -1,5 +1,19 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::{ipc::Response, Manager};
+
+/// A file the OS asked us to open (macOS "Open with" / double-click sends it as an event, not as an argument).
+#[derive(Default)]
+struct PendingOpen {
+    file: Mutex<Option<String>>,
+    args_used: AtomicBool,
+}
+
+fn is_sheet(p: &str) -> bool {
+    let l = p.to_lowercase();
+    l.ends_with(".xlsx") || l.ends_with(".csv") || l.ends_with(".sheetly")
+}
 
 fn data_file(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, String> {
     // Only plain file names are allowed in the app data folder.
@@ -100,13 +114,17 @@ fn path_exists(path: String) -> bool {
     std::path::Path::new(&path).is_file()
 }
 
-/// A spreadsheet path passed on the command line ("Open with Sheetly").
+/// The next file to open: one the OS sent with an "open file" event (macOS), else, the first time only,
+/// a spreadsheet path from the command line ("Open with Sheetly" on Windows and Linux).
 #[tauri::command]
-fn cli_file() -> Option<String> {
-    std::env::args().skip(1).find(|a| {
-        let l = a.to_lowercase();
-        l.ends_with(".xlsx") || l.ends_with(".csv") || l.ends_with(".sheetly")
-    })
+fn cli_file(state: tauri::State<'_, PendingOpen>) -> Option<String> {
+    if let Some(f) = state.file.lock().ok().and_then(|mut g| g.take()) {
+        return Some(f);
+    }
+    if state.args_used.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    std::env::args().skip(1).find(|a| is_sheet(a))
 }
 
 fn urldecode(s: &str) -> String {
@@ -129,11 +147,31 @@ fn urldecode(s: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(PendingOpen::default())
         .invoke_handler(tauri::generate_handler![
             read_file, write_file, data_read, data_write, data_delete, data_exists, path_exists, cli_file
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running Sheetly");
+    app.run(|_handle, _event| {
+        // macOS delivers "open this file" as an event, at launch or while running. Keep the path for
+        // cli_file and tell the page; it asks cli_file, so the file is opened once even if both happen.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            use tauri::Emitter;
+            let file = urls
+                .into_iter()
+                .filter_map(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .find(|p| is_sheet(p));
+            if let Some(f) = file {
+                if let Ok(mut g) = _handle.state::<PendingOpen>().file.lock() {
+                    *g = Some(f);
+                }
+                let _ = _handle.emit("open-file", ());
+            }
+        }
+    });
 }
