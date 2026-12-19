@@ -15,7 +15,7 @@ sheet tabs, a status bar with Average / Count / Sum, zoom, and light and dark mo
 Sheetly is an independent project and is not affiliated with Microsoft. It never connects to the internet and collects no data.
 Released under the [MIT license](LICENSE).
 
-## Install (friends: read this)
+## Install
 
 1. Get `Sheetly_0.2.1_x64-setup.exe` (the installer) from whoever sent it to you. It is about 1.2 MB.
 2. Double-click it. It installs for your user only, so no administrator password is needed.
