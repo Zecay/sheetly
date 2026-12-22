@@ -1044,7 +1044,7 @@ export function openAbout(): void {
   openDialog({
     title: 'About Sheetly',
     width: 380,
-    content: h('div', {}, h('div', { style: { fontSize: '18px', fontWeight: '600', marginBottom: '6px' } }, 'Sheetly 0.1'), h('div', { class: 'msg-text' }, 'A small, fast, offline spreadsheet for Windows.\n\nSheetly never connects to the internet and collects no data. It is made for personal, non-commercial use.\n\nBuilt with Tauri 2, Rust and TypeScript.')),
+    content: h('div', {}, h('div', { style: { fontSize: '18px', fontWeight: '600', marginBottom: '6px' } }, 'Sheetly 0.3.0-alpha'), h('div', { class: 'msg-text' }, 'A small, fast, offline spreadsheet for Windows.\n\nSheetly never connects to the internet and collects no data. It is made for personal, non-commercial use.\n\nBuilt with Tauri 2, Rust and TypeScript.')),
     buttons: [{ label: 'OK', primary: true }],
   });
 }

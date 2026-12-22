@@ -3,7 +3,7 @@
 All notable changes to Sheetly are listed here, newest first.
 Sheetly is in early **alpha**: expect bugs, and please report them in the GitHub issues.
 
-## Unreleased
+## 0.3.0-alpha
 
 Added:
 

@@ -6,7 +6,7 @@ sheet tabs, a status bar with Average / Count / Sum, zoom, and light and dark mo
 
 **[Use Sheetly in your browser](https://zecay.dev/sheetly/)** (nothing to install) · **[Download for Windows](https://zecay.dev/download/sheetly/)** · More projects: [zecay.dev](https://zecay.dev)
 
-> **Early alpha (0.2.1-alpha).** Expect bugs. Please open an issue if you find one. See [CHANGELOG.md](CHANGELOG.md).
+> **Early alpha (0.3.0-alpha).** Expect bugs. Please open an issue if you find one. See [CHANGELOG.md](CHANGELOG.md).
 >
 > **Testing status:** the Linux and macOS builds have **not been tested** at all yet, so they may not start or may
 > behave oddly. Windows is the main platform, but it can still have bugs too, especially in newer features such as
@@ -17,7 +17,7 @@ Released under the [MIT license](LICENSE).
 
 ## Install
 
-1. Get `Sheetly_0.2.1_x64-setup.exe` (the installer) from whoever sent it to you. It is about 1.2 MB.
+1. Get `Sheetly_0.3.0_x64-setup.exe` (the installer) from the [Releases page](https://github.com/Zecay/sheetly/releases). It is about 1.2 MB.
 2. Double-click it. It installs for your user only, so no administrator password is needed.
 3. **Windows SmartScreen will warn you.** Sheetly is not code-signed (a signing certificate costs money), so Windows
    shows *"Windows protected your PC"*. This is expected for any unsigned app.
@@ -77,7 +77,7 @@ npm run tauri build     # produces the installer and the exe
 Output:
 
 - `src-tauri/target/release/sheetly.exe` (portable, 3.2 MB)
-- `src-tauri/target/release/bundle/nsis/Sheetly_0.2.1_x64-setup.exe` (installer, 1.2 MB)
+- `src-tauri/target/release/bundle/nsis/Sheetly_0.3.0_x64-setup.exe` (installer, 1.2 MB)
 
 The release profile uses `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`.
 

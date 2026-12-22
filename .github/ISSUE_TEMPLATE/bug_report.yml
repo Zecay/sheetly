@@ -26,4 +26,4 @@ body:
     id: version
     attributes:
       label: Sheetly version
-      placeholder: 0.1.0-alpha
+      placeholder: 0.3.0-alpha
