@@ -345,6 +345,7 @@ export class CellEditor {
     if (next && /[A-Za-z0-9_.]/.test(next)) return this.hideSuggest();
     const items: { label: string; insert: string; desc: string; fn: boolean }[] = [];
     for (const [name, def] of FUNCS) {
+      if (name === 'SINGLE' || name === 'ANCHORARRAY') continue; // written @ and #
       if (name.startsWith(frag)) items.push({ label: name, insert: name + '(', desc: def.desc, fn: true });
     }
     items.sort((a, b) => a.label.length - b.label.length || a.label.localeCompare(b.label));

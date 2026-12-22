@@ -16,6 +16,8 @@ export const E = {
   NUM: new FErr('#NUM!'),
   NULL: new FErr('#NULL!'),
   CIRC: new FErr('#CIRC!'),
+  SPILL: new FErr('#SPILL!'),
+  CALC: new FErr('#CALC!'),
 };
 
 const ERR_BY_CODE = new Map<string, FErr>(Object.values(E).map((e) => [e.code, e]));

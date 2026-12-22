@@ -1,6 +1,7 @@
 // Canvas-based virtualized grid: rendering, selection, keyboard and mouse interaction, scrolling, editing.
 import { MAX_COLS, MAX_ROWS, Rect, a1, cellKey, colName, normRect, rectText } from '../core/addr';
-import { CFEngine } from '../core/cf';
+import { CFEngine, CFResult } from '../core/cf';
+import { drawCfIcon } from './cficons';
 import { formatValue, FILL_MARK, generalFormat } from '../core/numfmt';
 import { Cell, Sheet, Workbook } from '../core/model';
 import { FErr, Value } from '../core/values';
@@ -61,8 +62,14 @@ export interface GridHost {
   editStateChanged(): void;
   editorFont(r: number, c: number): { css: string };
   editorText(r: number, c: number): string;
-  message(text: string): void;
+  message(text: string, alert?: boolean): void;
   clearSelection(): void;
+  /** Called after each paint (charts follow the scroll position). */
+  afterRender?(): void;
+  /** The mouse is over this cell (null: over something else). */
+  hoverCell?(at: { r: number; c: number } | null): void;
+  /** Ctrl+click on a cell; true when it opened a link. */
+  followLink?(r: number, c: number): boolean;
 }
 
 interface Seg {
@@ -654,6 +661,7 @@ export class Grid {
       ctx.stroke();
     }
     this.updateScrollbars();
+    this.host.afterRender?.();
   }
 
   private drawCells(cols: Seg[], rows: Seg[], q: { x: number; y: number; w: number; h: number }): void {
@@ -685,7 +693,7 @@ export class Grid {
     }
     const hasCF = s.cf.length > 0;
     const editing = this.editor.active ? this.editor : null;
-    const painted: { r: number; c: number; x: number; y: number; w: number; h: number; cell: Cell; cfc?: string; cf?: { bold?: boolean; italic?: boolean } }[] = [];
+    const painted: { r: number; c: number; x: number; y: number; w: number; h: number; cell: Cell; cfc?: string; cf?: CFResult }[] = [];
     // Borders are drawn after every fill: a fill overlaps its neighbours by 1px and would erase their lines.
     const bordered: { st: import('../core/model').CellStyle; x: number; y: number; w: number; h: number; filled: boolean }[] = [];
     // pass 1: fills and bars
@@ -739,7 +747,35 @@ export class Grid {
     // pass 2: text
     for (const p of painted) {
       if (editing && editing.r === p.r && editing.c === p.c) continue;
+      const ic = p.cf?.icon;
+      if (ic) {
+        // icon sets: the icon sits at the left of the cell, the value to its right
+        const sz = Math.max(6, Math.min(16 * this.zoom, p.h - 4, p.w - 4));
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(p.x, p.y, p.w, p.h);
+        ctx.clip();
+        drawCfIcon(ctx, ic.set, ic.i, p.x + 3 * this.zoom, p.y + (p.h - sz) / 2, sz);
+        ctx.restore();
+        if (ic.hideValue) continue;
+        const shift = sz + 4 * this.zoom;
+        this.drawText(p.r, p.c, p.x + shift, p.y, Math.max(0, p.w - shift), p.h, p.cell, p.cfc, p.cf);
+        continue;
+      }
       this.drawText(p.r, p.c, p.x, p.y, p.w, p.h, p.cell, p.cfc, p.cf);
+    }
+    // notes: a red corner
+    for (const n of s.comments) {
+      const b = this.cellRect(n.r, n.c);
+      if (!b.w || !b.h || b.x > q.x + q.w || b.x + b.w < q.x || b.y > q.y + q.h || b.y + b.h < q.y) continue;
+      const d = Math.min(7 * this.zoom, b.w, b.h);
+      ctx.fillStyle = '#d83b01';
+      ctx.beginPath();
+      ctx.moveTo(b.x + b.w - d, b.y);
+      ctx.lineTo(b.x + b.w, b.y);
+      ctx.lineTo(b.x + b.w, b.y + d);
+      ctx.closePath();
+      ctx.fill();
     }
     // filter buttons
     if (s.filter) {
@@ -1612,6 +1648,7 @@ export class Grid {
       return;
     }
     if (h.zone !== 'cell') return;
+    this.host.hoverCell?.(null);
     if (h.filterCol !== null) {
       const cr = this.cellRect(h.r, h.filterCol);
       const ar = this.area.getBoundingClientRect();
@@ -1631,6 +1668,7 @@ export class Grid {
     if (e.shiftKey) {
       this.select(this.anchor.r, this.anchor.c, h.r, h.c, true);
     } else if (addKey(e)) {
+      if (this.host.followLink?.(h.r, h.c)) return;
       const m = this.expandForMerges({ r1: h.r, c1: h.c, r2: h.r, c2: h.c });
       this.ranges.push(m);
       this.active = { r: h.r, c: h.c };
@@ -1844,6 +1882,7 @@ export class Grid {
     else if (h.zone === 'rowHeader') cur = h.resize !== null ? 'row-resize' : 'default';
     else if (h.zone === 'corner') cur = 'default';
     else if (h.zone === 'cell') cur = h.filterCol !== null ? 'default' : h.onHandle ? 'crosshair' : h.onBorder ? 'move' : 'cell';
+    this.host.hoverCell?.(h.zone === 'cell' ? { r: h.r, c: h.c } : null);
     if (cur !== this.cursor) {
       this.cursor = cur;
       this.area.style.cursor = cur;
@@ -2065,7 +2104,7 @@ export class Grid {
     const text = this.editor.text;
     const err = this.host.commitCell(r, c, text);
     if (err) {
-      this.host.message(err);
+      this.host.message(err, true);
       return false;
     }
     this.editor.stop();

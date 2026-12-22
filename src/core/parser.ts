@@ -21,9 +21,10 @@ export type Node =
   | { k: 'pct'; x: Node }
   | { k: 'bin'; op: string; l: Node; r: Node }
   | { k: 'call'; name: string; args: Node[] }
+  | { k: 'array'; rows: (number | string | boolean | FErr)[][] }
   | { k: 'missing' };
 
-export type TokKind = 'num' | 'str' | 'bool' | 'err' | 'ref' | 'name' | 'func' | 'op' | 'lparen' | 'rparen' | 'comma' | 'ws' | 'bad';
+export type TokKind = 'num' | 'str' | 'bool' | 'err' | 'ref' | 'name' | 'func' | 'op' | 'lparen' | 'rparen' | 'comma' | 'lbrace' | 'rbrace' | 'ws' | 'bad';
 
 export interface Token {
   kind: TokKind;
@@ -44,7 +45,7 @@ const REF_RE = new RegExp(
 );
 const NUM_RE = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
 const NAME_RE = /^[A-Za-z_\\À-￿][\w.À-￿]*/;
-const ERR_RE = /^#(?:DIV\/0!|REF!|NAME\?|VALUE!|N\/A|NUM!|NULL!|CIRC!)/i;
+const ERR_RE = /^#(?:DIV\/0!|REF!|NAME\?|VALUE!|N\/A|NUM!|NULL!|CIRC!|SPILL!|CALC!)/i;
 
 function unquoteSheet(s: string): string {
   s = s.slice(0, -1); // strip !
@@ -146,6 +147,18 @@ export function tokenize(src: string, keepWs = false): Token[] {
         i += m[0].length;
         continue;
       }
+      // A1# is the whole spilled result of the formula in A1
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === 'ref' && prev.end === i && !prev.range!.b) {
+        out.push({ kind: 'op', text: '#', start: i, end: i + 1 });
+        i++;
+        continue;
+      }
+    }
+    if (ch === '{' || ch === '}') {
+      out.push({ kind: ch === '{' ? 'lbrace' : 'rbrace', text: ch, start: i, end: i + 1 });
+      i++;
+      continue;
     }
     const rest = i === 0 ? src : src.slice(i);
     // references first (they begin with a letter, $, digit or quote)
@@ -218,7 +231,7 @@ export function tokenize(src: string, keepWs = false): Token[] {
       i += 2;
       continue;
     }
-    if ('+-*/^&=<>%:'.includes(ch)) {
+    if ('+-*/^&=<>%:@'.includes(ch)) {
       out.push({ kind: 'op', text: ch, start: i, end: i + 1 });
       i++;
       continue;
@@ -290,6 +303,10 @@ export function parseFormula(src: string): Node {
         depth--;
       }
     }
+    if (t && t.kind === 'op' && t.text === '@') {
+      next();
+      return { k: 'call', name: 'SINGLE', args: [parsePostfix()] };
+    }
     return parsePostfix();
   }
 
@@ -323,6 +340,34 @@ export function parseFormula(src: string): Node {
     return args;
   }
 
+  /** Array constant: {1,2;3,4} (commas between columns, semicolons between rows). */
+  function parseArray(): Node {
+    const rows: (number | string | boolean | FErr)[][] = [[]];
+    for (;;) {
+      let t = next();
+      let sign = 1;
+      if (t && t.kind === 'op' && (t.text === '-' || t.text === '+')) {
+        if (t.text === '-') sign = -1;
+        t = next();
+        if (!t || t.kind !== 'num') throw new ParseError('Bad array constant');
+      }
+      const row = rows[rows.length - 1];
+      if (!t) throw new ParseError('Missing }');
+      if (t.kind === 'num') row.push(sign * parseFloat(t.text));
+      else if (t.kind === 'str') row.push(t.text);
+      else if (t.kind === 'bool') row.push(t.text.toUpperCase() === 'TRUE');
+      else if (t.kind === 'err') row.push(errFromCode(t.text)!);
+      else throw new ParseError('Bad array constant');
+      const s = next();
+      if (!s) throw new ParseError('Missing }');
+      if (s.kind === 'rbrace') break;
+      if (s.kind !== 'comma') throw new ParseError('Bad array constant');
+      if (src[s.start] === ';') rows.push([]);
+    }
+    if (rows.some((r) => r.length !== rows[0].length)) throw new ParseError('Array rows differ in length');
+    return { k: 'array', rows };
+  }
+
   function parsePrimary(): Node {
     const t = next();
     if (!t) throw new ParseError('Unexpected end');
@@ -351,6 +396,10 @@ export function parseFormula(src: string): Node {
           }
           p = save;
         }
+        if (nx && nx.kind === 'op' && nx.text === '#') {
+          next();
+          return { k: 'call', name: 'ANCHORARRAY', args: [{ k: 'ref', sheet: t.sheet, a: rg.a }] };
+        }
         return { k: 'ref', sheet: t.sheet, a: rg.a };
       }
       case 'name':
@@ -360,6 +409,8 @@ export function parseFormula(src: string): Node {
         if (!l || l.kind !== 'lparen') throw new ParseError('Expected (');
         return { k: 'call', name: t.text.toUpperCase(), args: parseArgs() };
       }
+      case 'lbrace':
+        return parseArray();
       case 'lparen': {
         const e = parseExpr(1);
         const r = next();
@@ -434,6 +485,22 @@ export function shiftFormula(formula: string, dr: number, dc: number): string {
     const nb = sh(b, true);
     if (!nb) return null;
     return { a: na, b: nb };
+  });
+}
+
+/** Move a formula from one cell to another while turning rows into columns (Paste Special > Transpose). */
+export function transposeFormula(formula: string, from: { r: number; c: number }, to: { r: number; c: number }): string {
+  return rewriteRefs(formula, (_s, a, b, whole) => {
+    if (whole) return { a, b };
+    const turn = (x: RefPart): RefPart | null => {
+      if (x.absR && x.absC) return x;
+      const r = x.absR ? x.r : to.r + (x.c - from.c);
+      const c = x.absC ? x.c : to.c + (x.r - from.r);
+      return r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS ? null : { ...x, r, c };
+    };
+    const na = turn(a);
+    const nb = b && turn(b);
+    return na && (!b || nb) ? { a: na, b: nb ?? undefined } : null;
   });
 }
 

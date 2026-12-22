@@ -1,6 +1,6 @@
 // Turning typed text into cell content, and cell content back into editable text.
 import { FErr, E, Value, errFromCode, ymdToSerial } from './values';
-import { parseNumberText, parseDateText, numToStr } from './eval';
+import { monthIndex, parseNumberText, parseDateText, numToStr, validDay } from './eval';
 import { isDateFormat, formatValue } from './numfmt';
 import type { Cell, CellStyle } from './model';
 
@@ -62,15 +62,20 @@ export function parseInput(text: string, existingFmt?: string): Parsed {
     else fmt = /\d:\d{2}:\d{2}/.test(t) ? 'h:mm:ss' : 'h:mm';
     return { v: d, fmt };
   }
-  // month/day without year
-  m = /^(\d{1,2})\/(\d{1,2})$/.exec(t);
-  if (m) {
-    const mo = parseInt(m[1], 10);
-    const dd = parseInt(m[2], 10);
-    if (mo >= 1 && mo <= 12 && dd >= 1 && dd <= 31) {
-      return { v: ymdToSerial(new Date().getFullYear(), mo, dd), fmt: 'd-mmm' };
-    }
-  }
+  // fraction: 1 1/2 or 0 1/2
+  m = /^([-+]?)(\d+)\s+(\d+)\/(\d+)$/.exec(t);
+  if (m && +m[4] > 0) return { v: (m[1] === '-' ? -1 : 1) * (+m[2] + +m[3] / +m[4]), fmt: m[4].length > 1 ? '# ??/??' : '# ?/?' };
+  // a day without its year: 1/5, Jan 5, 5-Jan
+  const thisYear = new Date().getFullYear();
+  let mo = 0;
+  let dd = 0;
+  if ((m = /^(\d{1,2})\/(\d{1,2})$/.exec(t))) [mo, dd] = [+m[1], +m[2]];
+  else if ((m = /^([A-Za-z]{3,9})[\s-](\d{1,2})$/.exec(t))) [mo, dd] = [monthIndex(m[1]) + 1, +m[2]];
+  else if ((m = /^(\d{1,2})[\s-]([A-Za-z]{3,9})$/.exec(t))) [mo, dd] = [monthIndex(m[2]) + 1, +m[1]];
+  if (mo && validDay(thisYear, mo, dd)) return { v: ymdToSerial(thisYear, mo, dd), fmt: 'd-mmm' };
+  // a month: Jan 2024
+  m = /^([A-Za-z]{3,9})[\s-](\d{4})$/.exec(t);
+  if (m && monthIndex(m[1]) >= 0 && +m[2] >= 1900) return { v: ymdToSerial(+m[2], monthIndex(m[1]) + 1, 1), fmt: 'mmm-yy' };
   return { v: text };
 }
 
@@ -85,8 +90,11 @@ export function editText(cell: Cell | undefined, style?: CellStyle): string {
   if (typeof v === 'number') {
     const fmt = style?.fmt;
     if (fmt && isDateFormat(fmt)) {
-      const hasTime = /[hs]/i.test(fmt.replace(/"[^"]*"/g, ''));
-      const hasDate = /[ymd]/i.test(fmt.replace(/"[^"]*"/g, ''));
+      const code = fmt.replace(/"[^"]*"|\\./g, '').replace(/\[(?![hms]+\])[^\]]*\]/gi, '');
+      const hasTime = /[hs]/i.test(code);
+      // an m next to hours or seconds means minutes
+      const noTime = code.replace(/h+\]?[^a-z]*m+/gi, '').replace(/m+[^a-z]*s/gi, '').replace(/am\/pm|a\/p|\[m+\]/gi, '');
+      const hasDate = /[ymd]/i.test(noTime) || v < 0 || v >= 1;
       if (hasDate && hasTime) return formatValue(v, 'm/d/yyyy h:mm:ss').text;
       if (hasDate) return formatValue(v, 'm/d/yyyy').text;
       return formatValue(v, 'h:mm:ss').text;

@@ -12,7 +12,7 @@ struct PendingOpen {
 
 fn is_sheet(p: &str) -> bool {
     let l = p.to_lowercase();
-    l.ends_with(".xlsx") || l.ends_with(".csv") || l.ends_with(".sheetly")
+    [".xlsx", ".csv", ".sheetly", ".ods", ".xls", ".tsv"].iter().any(|e| l.ends_with(e))
 }
 
 fn data_file(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, String> {
@@ -127,6 +127,28 @@ fn cli_file(state: tauri::State<'_, PendingOpen>) -> Option<String> {
     std::env::args().skip(1).find(|a| is_sheet(a))
 }
 
+/// Hand a web or mail link to the system's default program. Nothing else is accepted, so a spreadsheet
+/// from someone else cannot start programs or open local files.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let low = url.to_ascii_lowercase();
+    let known = low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:");
+    if !known || url.len() > 2000 || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>')) {
+        return Err("Only web and email links can be opened.".into());
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn urldecode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -151,7 +173,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(PendingOpen::default())
         .invoke_handler(tauri::generate_handler![
-            read_file, write_file, data_read, data_write, data_delete, data_exists, path_exists, cli_file
+            read_file, write_file, data_read, data_write, data_delete, data_exists, path_exists, cli_file, open_url
         ])
         .build(tauri::generate_context!())
         .expect("error while running Sheetly");

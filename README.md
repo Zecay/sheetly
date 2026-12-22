@@ -39,23 +39,27 @@ If you received the bare `sheetly.exe` instead, just double-click it (same Smart
   PageUp/PageDown, F2 to edit, type to replace, Esc to cancel, Delete to clear, resizable rows and columns
   (double-click the border to autofit), freeze panes.
 - **Formulas**: `+ - * / ^ & = <> < > <= >= %`, `$A$1` references, ranges, `Sheet2!A1`, named ranges, the errors
-  `#DIV/0! #REF! #NAME? #VALUE! #N/A #NUM! #CIRC!`, and about 130 functions (SUM, AVERAGE, COUNTIF(S), SUMIF(S),
-  IF, IFS, IFERROR, VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, TEXT, TEXTJOIN, DATE, TODAY, RAND and many more).
+  `#DIV/0! #REF! #NAME? #VALUE! #N/A #NUM! #CIRC!`, and about 260 functions (SUM, AVERAGE, COUNTIF(S), SUMIF(S),
+  IF, IFS, IFERROR, VLOOKUP, HLOOKUP, XLOOKUP, INDEX, MATCH, TEXT, TEXTJOIN, DATE, TODAY, PMT, IRR, NETWORKDAYS and many more).
+  Arrays spill like in current Excel (FILTER, SORT, UNIQUE, SEQUENCE, `A1#`).
   Typing `=` shows an autocomplete list with argument hints, and references are colour-coded while you edit.
   Only the cells affected by a change are recalculated.
 - **Editing**: undo/redo (200 steps), copy / cut / paste (also to and from other programs as tab-separated text),
   fill handle (copies, adjusts references, continues 1,2,3 / Mon,Tue / Jan,Feb / Item 1, Item 2),
-  insert and delete rows and columns with formulas updated, Find & Replace, sort, AutoFilter.
+  insert and delete rows and columns with formulas updated, Find & Replace, sort, AutoFilter, notes, links.
+- **Data tools**: data validation with dropdown lists, Remove Duplicates, Text to Columns, Goal Seek.
 - **Formatting**: font, size, bold / italic / underline / strikethrough, colours, borders, alignment, wrap, merge,
   number formats (General, Number, Currency, Accounting, Percent, Date, Time, Fraction, Scientific, Text, Custom),
   the Format Cells dialog (Ctrl+1), Format Painter, conditional formatting (highlight rules, top/bottom, data bars,
-  colour scales) and cell styles.
-- **Files**: open and save `.xlsx` and `.csv` (and Sheetly's own `.sheetly`), multiple sheets (add, rename, delete,
-  reorder, colour), recent files, autosave recovery every minute, print or save as PDF.
+  colour scales, icon sets) and cell styles.
+- **Charts**: column, bar, line, area, pie, doughnut and scatter charts (Insert tab), stacked and 100 % stacked,
+  that update when the data changes. Drag to move, drag the handles to resize, double-click to edit.
+  Charts are saved in `.xlsx` and `.sheetly` files, and charts in Excel files open in Sheetly.
+- **Files**: open and save `.xlsx`, `.csv`, `.tsv`, `.ods`, `.xls` (Excel 97-2003), `.html` and Sheetly's own
+  `.sheetly`. Formulas in `.xls` files open as their results. Multiple sheets (add, rename, delete,
+  reorder, colour, hide), recent files, autosave recovery every minute, print or save as PDF.
 - **Polish**: zoom 10–400 % (also Ctrl + mouse wheel), right-click menus, tooltips on ribbon buttons, Excel-style
   keyboard shortcuts, dark mode (View tab).
-
-Charts are not included yet.
 
 ## Build it yourself
 
@@ -82,5 +86,5 @@ The release profile uses `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `
 - `src/core/` – the spreadsheet engine with no DOM dependency: parser, evaluator, functions, dependency graph and
   recalculation, number formats, editing operations, `.xlsx` / `.csv` / native readers and writers, conditional formats.
 - `src/ui/` – canvas grid, cell editor, ribbon, dialogs, file menu, printing.
-- `src-tauri/` – the Rust shell: a window plus a few commands for reading and writing files.
+- `src-tauri/` – the Rust shell: a window plus a few commands for reading and writing files and opening web links.
 - `tests/` – unit tests (`npm test`).

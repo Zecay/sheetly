@@ -57,10 +57,10 @@ export function parseCSV(text: string, delim?: string): string[][] {
   return rows;
 }
 
-export function readCSV(text: string): Workbook {
+export function readCSV(text: string, delim?: string): Workbook {
   const wb = new Workbook();
   const sheet = wb.sheets[0];
-  const rows = parseCSV(text);
+  const rows = parseCSV(text, delim);
   if (rows.length > MAX_ROWS) throw new Error(`The CSV file has ${rows.length.toLocaleString()} rows; Sheetly supports at most ${MAX_ROWS.toLocaleString()}.`);
   if (rows.some((r) => r.length > MAX_COLS)) throw new Error(`The CSV file has more than ${MAX_COLS.toLocaleString()} columns.`);
   wb.transact('import', () => {

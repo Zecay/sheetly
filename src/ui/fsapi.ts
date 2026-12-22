@@ -24,10 +24,14 @@ export interface FileFilter {
 }
 
 export const OPEN_FILTERS: FileFilter[] = [
-  { name: 'Spreadsheets', extensions: ['xlsx', 'csv', 'sheetly'] },
+  { name: 'Spreadsheets', extensions: ['xlsx', 'csv', 'sheetly', 'ods', 'xls', 'tsv', 'txt', 'html', 'htm'] },
   { name: 'Excel Workbook', extensions: ['xlsx'] },
   { name: 'CSV (Comma delimited)', extensions: ['csv'] },
   { name: 'Sheetly Workbook', extensions: ['sheetly'] },
+  { name: 'OpenDocument Spreadsheet', extensions: ['ods'] },
+  { name: 'Excel 97-2003 Workbook', extensions: ['xls'] },
+  { name: 'Text (Tab delimited)', extensions: ['tsv', 'txt'] },
+  { name: 'Web Page', extensions: ['html', 'htm'] },
 ];
 
 export function baseName(path: string): string {
@@ -47,6 +51,8 @@ function pickerTypes(filters: FileFilter[]): any[] {
     html: 'text/html',
     ods: 'application/vnd.oasis.opendocument.spreadsheet',
     xls: 'application/vnd.ms-excel',
+    txt: 'text/plain',
+    htm: 'text/html',
   };
   return filters.map((f) => ({
     description: f.name,
@@ -60,7 +66,7 @@ export async function pickOpen(): Promise<{ path: string } | { file: File } | nu
     try {
       const [hd] = await w.showOpenFilePicker({
         multiple: false,
-        types: pickerTypes([{ name: 'Spreadsheets', extensions: ['xlsx', 'csv', 'sheetly'] }]),
+        types: pickerTypes([OPEN_FILTERS[0]]),
       });
       handles.set(hd.name, hd);
       return { path: hd.name };
@@ -78,7 +84,7 @@ export async function pickOpen(): Promise<{ path: string } | { file: File } | nu
   return new Promise((resolve) => {
     const inp = document.createElement('input');
     inp.type = 'file';
-    inp.accept = '.xlsx,.csv,.sheetly';
+    inp.accept = OPEN_FILTERS[0].extensions.map((e) => '.' + e).join(',');
     inp.onchange = () => resolve(inp.files && inp.files[0] ? { file: inp.files[0] } : null);
     inp.addEventListener('cancel', () => resolve(null));
     inp.click();
@@ -101,6 +107,12 @@ export async function pickSave(defaultName: string, filters: FileFilter[]): Prom
     }
   }
   return defaultName; // plain download
+}
+
+/** Open a web or mail link outside the app. The caller checks the address. */
+export async function openUrl(url: string): Promise<void> {
+  if (isTauri) await invoke('open_url', { url });
+  else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 export async function readBytes(path: string): Promise<Uint8Array> {

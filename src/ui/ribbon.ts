@@ -5,6 +5,7 @@ import { MenuItem, h, showColorMenu, showMenuBelow } from './dom';
 import { icon } from './icons';
 import { hasFilePicker, isTauri } from './fsapi';
 import { keyLabel, pdfPrinter } from './platform';
+import { ICON_SET_MENU } from './cficons';
 import type { App } from './app';
 import { CELL_STYLES } from './app';
 
@@ -31,13 +32,15 @@ const FONTS = ['Calibri', 'Arial', 'Arial Black', 'Cambria', 'Candara', 'Comic S
 const SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
 
 const CATEGORIES: Record<string, string[]> = {
-  Logical: ['IF', 'IFS', 'IFERROR', 'IFNA', 'AND', 'OR', 'NOT', 'XOR', 'SWITCH', 'TRUE', 'FALSE'],
-  Text: ['CONCAT', 'CONCATENATE', 'TEXTJOIN', 'LEFT', 'RIGHT', 'MID', 'LEN', 'UPPER', 'LOWER', 'PROPER', 'TRIM', 'CLEAN', 'EXACT', 'REPT', 'CHAR', 'CODE', 'VALUE', 'FIND', 'SEARCH', 'SUBSTITUTE', 'REPLACE', 'TEXT', 'NUMBERVALUE', 'T'],
-  'Date & Time': ['TODAY', 'NOW', 'DATE', 'TIME', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'WEEKDAY', 'DATEVALUE', 'TIMEVALUE', 'DAYS', 'EDATE', 'EOMONTH', 'DATEDIF'],
-  'Lookup & Reference': ['VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'LOOKUP', 'INDEX', 'MATCH', 'XMATCH', 'CHOOSE', 'ROW', 'COLUMN', 'ROWS', 'COLUMNS'],
-  'Math & Trig': ['SUM', 'SUMIF', 'SUMIFS', 'SUMPRODUCT', 'SUMSQ', 'PRODUCT', 'ABS', 'SIGN', 'INT', 'TRUNC', 'MOD', 'POWER', 'SQRT', 'EXP', 'LN', 'LOG', 'LOG10', 'PI', 'RAND', 'RANDBETWEEN', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'CEILING', 'FLOOR', 'SIN', 'COS', 'TAN', 'ATAN', 'DEGREES', 'RADIANS'],
-  Statistical: ['AVERAGE', 'AVERAGEIF', 'AVERAGEIFS', 'MIN', 'MAX', 'MINIFS', 'MAXIFS', 'COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'MEDIAN', 'MODE', 'LARGE', 'SMALL', 'RANK', 'STDEV', 'STDEV.S', 'STDEV.P', 'VAR', 'VAR.S', 'VAR.P'],
-  Information: ['ISNUMBER', 'ISTEXT', 'ISNONTEXT', 'ISLOGICAL', 'ISBLANK', 'ISERROR', 'ISERR', 'ISNA', 'ISEVEN', 'ISODD', 'NA', 'N'],
+  Logical: ['IF', 'IFS', 'IFERROR', 'IFNA', 'AND', 'OR', 'NOT', 'XOR', 'SWITCH', 'LET', 'TRUE', 'FALSE'],
+  Text: ['CONCAT', 'CONCATENATE', 'TEXTJOIN', 'LEFT', 'RIGHT', 'MID', 'LEN', 'UPPER', 'LOWER', 'PROPER', 'TRIM', 'CLEAN', 'EXACT', 'REPT', 'CHAR', 'CODE', 'VALUE', 'FIND', 'SEARCH', 'SUBSTITUTE', 'REPLACE', 'TEXT', 'NUMBERVALUE', 'T', 'TEXTSPLIT', 'TEXTBEFORE', 'TEXTAFTER', 'FIXED', 'DOLLAR', 'UNICHAR', 'UNICODE'],
+  'Date & Time': ['TODAY', 'NOW', 'DATE', 'TIME', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'WEEKDAY', 'DATEVALUE', 'TIMEVALUE', 'DAYS', 'EDATE', 'EOMONTH', 'DATEDIF', 'NETWORKDAYS', 'NETWORKDAYS.INTL', 'WORKDAY', 'WORKDAY.INTL', 'WEEKNUM', 'ISOWEEKNUM', 'YEARFRAC', 'DAYS360'],
+  'Lookup & Reference': ['VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'LOOKUP', 'INDEX', 'MATCH', 'XMATCH', 'CHOOSE', 'ROW', 'COLUMN', 'ROWS', 'COLUMNS', 'INDIRECT', 'OFFSET', 'ADDRESS', 'HYPERLINK', 'FORMULATEXT'],
+  'Dynamic Arrays': ['FILTER', 'SORT', 'SORTBY', 'UNIQUE', 'SEQUENCE', 'RANDARRAY', 'TRANSPOSE', 'TAKE', 'DROP', 'CHOOSEROWS', 'CHOOSECOLS', 'VSTACK', 'HSTACK', 'TOCOL', 'TOROW'],
+  Financial: ['PMT', 'IPMT', 'PPMT', 'PV', 'FV', 'NPER', 'RATE', 'NPV', 'IRR', 'XNPV', 'XIRR', 'CUMIPMT', 'CUMPRINC', 'EFFECT', 'NOMINAL', 'SLN', 'SYD', 'DDB'],
+  'Math & Trig': ['SUM', 'SUMIF', 'SUMIFS', 'SUMPRODUCT', 'SUMSQ', 'PRODUCT', 'ABS', 'SIGN', 'INT', 'TRUNC', 'MOD', 'POWER', 'SQRT', 'EXP', 'LN', 'LOG', 'LOG10', 'PI', 'RAND', 'RANDBETWEEN', 'ROUND', 'ROUNDUP', 'ROUNDDOWN', 'CEILING', 'FLOOR', 'SIN', 'COS', 'TAN', 'ATAN', 'DEGREES', 'RADIANS', 'ASIN', 'ACOS', 'ATAN2', 'SINH', 'COSH', 'TANH', 'QUOTIENT', 'MROUND', 'EVEN', 'ODD', 'CEILING.MATH', 'FLOOR.MATH', 'FACT', 'COMBIN', 'PERMUT', 'GCD', 'LCM', 'SUBTOTAL', 'AGGREGATE', 'MMULT', 'MDETERM', 'MINVERSE'],
+  Statistical: ['AVERAGE', 'AVERAGEIF', 'AVERAGEIFS', 'MIN', 'MAX', 'MINIFS', 'MAXIFS', 'COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'MEDIAN', 'MODE', 'LARGE', 'SMALL', 'RANK', 'STDEV', 'STDEV.S', 'STDEV.P', 'VAR', 'VAR.S', 'VAR.P', 'AVERAGEA', 'MAXA', 'MINA', 'GEOMEAN', 'HARMEAN', 'AVEDEV', 'DEVSQ', 'SKEW', 'KURT', 'PERCENTILE.INC', 'PERCENTILE.EXC', 'QUARTILE.INC', 'QUARTILE.EXC', 'PERCENTRANK.INC', 'PERCENTRANK.EXC', 'RANK.EQ', 'RANK.AVG', 'MODE.SNGL', 'FREQUENCY', 'CORREL', 'PEARSON', 'RSQ', 'SLOPE', 'INTERCEPT', 'COVARIANCE.P', 'COVARIANCE.S', 'FORECAST.LINEAR', 'NORM.DIST', 'NORM.INV', 'NORM.S.DIST', 'NORM.S.INV', 'STANDARDIZE', 'BINOM.DIST', 'POISSON.DIST'],
+  Information: ['ISNUMBER', 'ISTEXT', 'ISNONTEXT', 'ISLOGICAL', 'ISBLANK', 'ISERROR', 'ISERR', 'ISNA', 'ISEVEN', 'ISODD', 'ISREF', 'ISFORMULA', 'ERROR.TYPE', 'TYPE', 'SHEETS', 'NA', 'N'],
 };
 export const FUNCTION_CATEGORIES = CATEGORIES;
 
@@ -60,6 +63,13 @@ export class Ribbon {
     this.buildSearch();
     this.show('home');
     this.bindTips();
+    // refold whenever the ribbon's width changes (window resize, Appearance panel, fonts loading)
+    let raf = 0;
+    new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => this.fit());
+    }).observe(this.app.el.ribbon);
+    void document.fonts?.ready.then(() => this.fit());
   }
 
   // ------------------------------------------------------------------ chrome
@@ -129,6 +139,7 @@ export class Ribbon {
   }
 
   show(id: string): void {
+    this.closeFold();
     this.current = id;
     const panel = this.panels.get(id)!;
     const host = this.app.el.ribbon;
@@ -136,6 +147,84 @@ export class Ribbon {
     host.append(panel);
     for (const [k, b] of this.tabButtons) b.classList.toggle('active', k === id);
     this.update();
+    this.fit();
+  }
+
+  // ------------------------------------------------------------------ narrow windows
+  private fold: { group: HTMLElement; pop: HTMLElement; off: () => void } | null = null;
+
+  /** Fold groups from the right into single buttons until the tab fits the window, like Excel. */
+  private fit(): void {
+    this.closeFold();
+    const host = this.app.el.ribbon;
+    const panel = this.panels.get(this.current);
+    if (!panel || !panel.isConnected) return;
+    const groups = Array.from(panel.children).filter((x): x is HTMLElement => x.classList.contains('rb-group'));
+    for (const g of groups) g.classList.remove('folded');
+    const room = host.clientWidth - 8;
+    if (room <= 0) return;
+    for (let i = groups.length - 1; i >= 0 && panel.scrollWidth > room; i--) groups[i].classList.add('folded');
+  }
+
+  private openFold(g: HTMLElement): void {
+    this.closeFold();
+    const body = g.querySelector(':scope > .rb-body') as HTMLElement | null;
+    const btn = g.querySelector(':scope > .rb-fold') as HTMLElement | null;
+    if (!body || !btn) return;
+    const launch = g.querySelector(':scope > .rb-launch') as HTMLElement | null;
+    const pop = h('div', { class: 'rb-pop' });
+    pop.append(body);
+    if (launch) pop.append(launch);
+    document.body.append(pop);
+    const r = btn.getBoundingClientRect();
+    pop.style.top = r.bottom + 2 + 'px';
+    pop.style.left = Math.max(4, Math.min(r.left, window.innerWidth - pop.offsetWidth - 4)) + 'px';
+    g.classList.add('open');
+    const onDown = (e: Event) => {
+      const t = e.target as Node;
+      if (pop.contains(t) || btn.contains(t) || (t as HTMLElement).closest?.('.menu, .dlg-backdrop, #tip')) return;
+      this.closeFold();
+    };
+    // a command inside the popup closes it; buttons that open a menu keep it open until the menu is done
+    const onClick = (e: Event) => {
+      const t = e.target as HTMLElement;
+      // a button in the popup, or an item of a menu opened from it (e.g. Manage Rules…)
+      if (!(pop.contains(t) ? t.closest('button') : t.closest?.('.menu'))) return;
+      setTimeout(() => {
+        if (!document.querySelector('.menu')) this.closeFold();
+      }, 0);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') this.closeFold();
+    };
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('touchstart', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('click', onClick, true);
+    this.fold = {
+      group: g,
+      pop,
+      off: () => {
+        document.removeEventListener('mousedown', onDown, true);
+        document.removeEventListener('touchstart', onDown, true);
+        document.removeEventListener('keydown', onKey, true);
+        document.removeEventListener('click', onClick, true);
+      },
+    };
+  }
+
+  private closeFold(): void {
+    const f = this.fold;
+    if (!f) return;
+    this.fold = null;
+    f.off();
+    const label = f.group.querySelector(':scope > .rb-label');
+    const body = f.pop.querySelector(':scope > .rb-body');
+    const launch = f.pop.querySelector(':scope > .rb-launch');
+    if (body) f.group.insertBefore(body, label);
+    if (launch) f.group.append(launch);
+    f.pop.remove();
+    f.group.classList.remove('open');
   }
 
   update(): void {
@@ -249,7 +338,16 @@ export class Ribbon {
   }
 
   private group(label: string, body: (HTMLElement | null)[], launcher?: () => void): HTMLElement {
-    const g = h('div', { class: 'rb-group' }, h('div', { class: 'rb-body' }, body), h('div', { class: 'rb-label' }, label));
+    const bodyEl = h('div', { class: 'rb-body' }, body);
+    // When the window is too narrow, the group folds into this one button, which opens the group below it.
+    const svg = bodyEl.querySelector('.rb-btn.large svg') ?? bodyEl.querySelector('svg');
+    const fold = h('button', { class: 'rb-btn large rb-fold', type: 'button', 'data-tip': JSON.stringify([label, `Show the ${label} commands.`]) },
+      h('span', { html: svg ? svg.outerHTML : '', style: { display: 'flex' } }),
+      h('span', { class: 'lbl' }, label),
+      h('span', { class: 'caret' }));
+    const g = h('div', { class: 'rb-group' }, fold, bodyEl, h('div', { class: 'rb-label' }, label));
+    fold.addEventListener('mousedown', (e) => e.preventDefault());
+    fold.addEventListener('click', () => (this.fold?.group === g ? this.closeFold() : this.openFold(g)));
     if (launcher) {
       const l = h('button', { class: 'rb-launch', type: 'button', title: 'Format Cells' });
       l.addEventListener('click', launcher);
@@ -414,6 +512,7 @@ export class Ribbon {
         { label: 'Blue - White - Red Color Scale', cmd: () => this.app.run('cfScale', ['#5a8ac6', '#fcfcff', '#f8696b']) },
         { label: 'Yellow - Red Color Scale', cmd: () => this.app.run('cfScale', ['#ffeb84', '#f8696b']) },
       ] },
+      { label: 'Icon Sets', submenu: ICON_SET_MENU.flatMap((g) => [{ heading: g.group }, ...g.sets.map(([set, label]) => ({ label, cmd: () => this.app.run('cfIcons', set) }))]) },
       { sep: true },
       { label: 'New Rule…', cmd: () => this.app.run('cf', 'formula') },
       { label: 'Clear Rules', submenu: [
@@ -640,6 +739,20 @@ export class Ribbon {
         this.large({ icon: 'colsInsert', label: 'Insert Columns', tip: ['Insert Sheet Columns', 'Insert columns to the left of the selection.'], cmd: () => a.run('insertCols') }),
         this.large({ icon: 'insertCells', label: 'Insert Cells', tip: ['Insert Cells', 'Insert cells and shift existing ones right or down.', 'Ctrl+Shift++'], cmd: () => a.run('insertDialog') }),
       ]),
+      this.group('Charts', [
+        this.large({ icon: 'chColumn', label: 'Column', tip: ['Insert Column Chart', 'Compare values across categories with vertical bars. Select your data first.'], cmd: () => a.run('insertChart', 'column') }),
+        this.large({ icon: 'chLine', label: 'Line', tip: ['Insert Line Chart', 'Show trends over time. Select your data first.'], cmd: () => a.run('insertChart', 'line') }),
+        this.large({ icon: 'chPie', label: 'Pie', tip: ['Insert Pie Chart', 'Show parts of a whole. Select one column of numbers with its labels.'], cmd: () => a.run('insertChart', 'pie') }),
+        this.col(
+          this.small({ icon: 'chBar', label: 'Bar', left: true, tip: ['Insert Bar Chart', 'Compare values with horizontal bars.'], cmd: () => a.run('insertChart', 'bar') }),
+          this.small({ icon: 'chArea', label: 'Area', left: true, tip: ['Insert Area Chart', 'Show how totals change over time.'], cmd: () => a.run('insertChart', 'area') }),
+          this.small({ icon: 'chScatter', label: 'Scatter', left: true, tip: ['Insert Scatter Chart', 'Plot pairs of numbers: the first column is X.'], cmd: () => a.run('insertChart', 'scatter') }),
+        ),
+      ]),
+      this.group('Links & Notes', [
+        this.large({ icon: 'link', label: 'Link', tip: ['Link', 'Link the cell to a web page, an email address or a place in this workbook.', 'Ctrl+K'], cmd: () => a.run('link') }),
+        this.large({ icon: 'note', label: 'Note', tip: ['Note', 'Add a note to the cell, or edit the one it has.', 'Shift+F2'], cmd: () => a.run('note') }),
+      ]),
       this.group('Filters', [
         this.large({ icon: 'filter', label: 'Filter', tip: ['Filter', 'Turn on filtering so you can narrow down your data.', 'Ctrl+Shift+L'], cmd: () => a.run('filter'), on: () => !!a.sheet.filter }),
       ]),
@@ -740,6 +853,12 @@ export class Ribbon {
         ),
       ]),
       this.group('Data Tools', [
+        this.large({ icon: 'split', label: 'Text to Columns', tip: ['Text to Columns', 'Split one column of text into several columns.'], cmd: () => a.run('textToColumns') }),
+        this.large({ icon: 'dupes', label: 'Remove Duplicates', tip: ['Remove Duplicates', 'Delete rows that repeat an earlier row.'], cmd: () => a.run('removeDuplicates') }),
+        this.large({ icon: 'validation', label: 'Data Validation', tip: ['Data Validation', 'Limit what can be typed in a cell, or let people pick from a dropdown list.'], cmd: () => a.run('validation') }),
+        this.large({ icon: 'goal', label: 'Goal Seek', tip: ['Goal Seek', 'Find the input that makes a formula give the result you want.'], cmd: () => a.run('goalSeek') }),
+      ]),
+      this.group('Files', [
         this.large({ icon: 'open', label: 'From CSV', tip: ['From CSV', 'Open a comma-separated values file.'], cmd: () => a.run('open') }),
         this.large({ icon: 'exportIcon', label: 'To CSV', tip: ['Save as CSV', 'Save the active sheet as a CSV file.'], cmd: () => a.run('exportCsv') }),
       ]),
@@ -750,6 +869,14 @@ export class Ribbon {
   panel_review(): HTMLElement[] {
     const a = this.app;
     return [
+      this.group('Notes', [
+        this.large({ icon: 'note', label: 'New Note', tip: ['New Note', 'Add a note to the cell, or edit the one it has.', 'Shift+F2'], cmd: () => a.run('note') }),
+        this.large({ icon: 'trash', label: 'Delete', tip: ['Delete Note', 'Delete the notes in the selected cells.'], cmd: () => a.run('noteDelete') }),
+        this.col(
+          this.small({ icon: 'left', label: 'Previous', left: true, tip: ['Previous Note', 'Jump to the previous note on this sheet.'], cmd: () => a.run('notePrev') }),
+          this.small({ icon: 'right', label: 'Next', left: true, tip: ['Next Note', 'Jump to the next note on this sheet.'], cmd: () => a.run('noteNext') }),
+        ),
+      ]),
       this.group('Workbook', [
         this.large({ icon: 'stats', label: 'Workbook Statistics', tip: ['Workbook Statistics', 'Show the number of sheets, cells and formulas in this workbook.'], cmd: () => a.run('stats') }),
       ]),

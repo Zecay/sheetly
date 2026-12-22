@@ -906,6 +906,7 @@ function ruleText(r: CFRule): string {
     case 'below': return r.equal ? 'Equal to or Below Average' : 'Below Average';
     case 'scale': return `${r.colors?.length ?? 2}-Color Scale`;
     case 'bar': return 'Data Bar';
+    case 'icons': return 'Icon Set';
     default: return 'Formula: ' + (r.v1 ?? '');
   }
 }
@@ -918,7 +919,7 @@ export function openCFManager(app: App): void {
     tbody.innerHTML = '';
     if (!sheet.cf.length) tbody.append(h('tr', {}, h('td', { colspan: '3', style: { color: 'var(--muted)' } }, 'No rules on this sheet.')));
     sheet.cf.forEach((r, i) => {
-      const prev = h('span', { style: { display: 'inline-block', padding: '0 8px', background: r.style?.fill ?? (r.type === 'scale' ? `linear-gradient(90deg, ${r.colors?.join(',')})` : r.type === 'bar' ? r.barColor : ''), color: r.style?.color ?? '' } }, 'AaBbCc');
+      const prev = h('span', { style: { display: 'inline-block', padding: '0 8px', background: r.style?.fill ?? (r.type === 'scale' ? `linear-gradient(90deg, ${r.colors?.join(',')})` : r.type === 'bar' ? r.barColor : ''), color: r.style?.color ?? '' } }, r.type === 'icons' ? 'Icons' : 'AaBbCc');
       const tr = h('tr', { class: i === sel ? 'sel' : '' }, h('td', {}, ruleText(r)), h('td', {}, prev), h('td', {}, rectText(r.rect)));
       tr.addEventListener('click', () => {
         sel = i;
@@ -976,7 +977,7 @@ export function openInsertFunction(app: App): void {
     const q = search.value.trim().toUpperCase();
     const cat = catSel.value;
     const names = Array.from(FUNCS.keys())
-      .filter((n) => (!q || n.includes(q)) && (cat === 'all' || FUNCTION_CATEGORIES[cat].includes(n)))
+      .filter((n) => n !== 'SINGLE' && n !== 'ANCHORARRAY' && (!q || n.includes(q)) && (cat === 'all' || FUNCTION_CATEGORIES[cat].includes(n)))
       .sort();
     for (const n of names) {
       const li = h('div', { class: 'li' + (n === selName ? ' sel' : '') }, n);

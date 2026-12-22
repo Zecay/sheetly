@@ -1,9 +1,10 @@
 // Workbook model: sheets, sparse cells, styles, undo history and the recalculation engine.
 import { MAX_COLS, MAX_ROWS, Rect, cellKey, colIndex, keyCol, keyRow } from './addr';
-import { Ctx, DepRef, NameDef, SheetLike, WbLike, collectRefs, evaluate } from './eval';
+import { ArrVal, Ctx, DepRef, NameDef, SheetLike, WbLike, collectRefs, evaluateArray } from './eval';
 import { FErr, E, Value } from './values';
 import { Node, ParseError, parseFormula } from './parser';
 import './functions';
+import './functions2';
 
 // ---------------- styles ----------------
 
@@ -50,12 +51,13 @@ export interface Cell {
   f?: string; // formula text without leading "="
   s?: number; // style index
   ast?: Node | null; // cached parse (null = parse error)
+  sp?: number; // spilled from the array formula at this cell key; rebuilt by every recalculation, never saved
 }
 
 export interface CFRule {
   id: number;
   rect: Rect;
-  type: 'cell' | 'text' | 'dup' | 'unique' | 'top' | 'bottom' | 'scale' | 'bar' | 'formula' | 'above' | 'below';
+  type: 'cell' | 'text' | 'dup' | 'unique' | 'top' | 'bottom' | 'scale' | 'bar' | 'icons' | 'formula' | 'above' | 'below';
   op?: string; // > < >= <= = <> between notbetween ; text: contains, begins, ends, notcontains
   v1?: string;
   v2?: string;
@@ -67,11 +69,49 @@ export interface CFRule {
   style?: { color?: string; fill?: string; bold?: boolean; italic?: boolean };
   colors?: string[]; // color scale
   barColor?: string;
+  iconSet?: string; // icon set name as Excel writes it, e.g. 3Arrows, 3TrafficLights1, 5Rating
+  thresholds?: CFThreshold[]; // icon sets: one per icon, lowest first (the first is ignored: everything below gets icon 0)
+  reverse?: boolean; // icon sets: highest values get the first icon
+  iconOnly?: boolean; // icon sets: hide the cell value
+}
+
+export interface CFThreshold {
+  type: 'percent' | 'num' | 'percentile' | 'formula';
+  val: string;
+  gt?: boolean; // ">" instead of ">="
+}
+
+// ---------------- charts ----------------
+
+export type ChartType = 'column' | 'bar' | 'line' | 'area' | 'pie' | 'doughnut' | 'scatter';
+/** A block of cells a chart reads; sheet is the sheet's id. */
+export interface ChartRef {
+  sheet: number;
+  rect: Rect;
+}
+export interface ChartSeries {
+  name?: ChartRef | string;
+  cat?: ChartRef; // category labels (x values for scatter)
+  val: ChartRef;
+  color?: string;
+}
+export interface Chart {
+  id: number;
+  type: ChartType;
+  grouping?: 'stacked' | 'percent'; // column, bar, line, area
+  title?: string; // shown above the chart; empty = no title
+  legend: boolean;
+  series: ChartSeries[];
+  /** Top-left corner: a cell plus an offset in px (at 100% zoom), then the size in px. */
+  at: { r: number; c: number; dx: number; dy: number };
+  w: number;
+  h: number;
 }
 
 export interface AutoFilter {
   rect: Rect; // header row is rect.r1
   cols: Map<number, Set<string>>; // allowed display strings per column
+  sizes?: Map<number, number>; // heights of rows the filter hid, to put back later
 }
 
 /** Kept from opened .xlsx files and written back; Sheetly has no editor for these yet. */
@@ -96,6 +136,11 @@ export interface DataValidation {
 }
 
 // ---------------- Excel name rules ----------------
+
+export function cloneChart(c: Chart): Chart {
+  const ref = (r: ChartRef) => ({ sheet: r.sheet, rect: { ...r.rect } });
+  return { ...c, at: { ...c.at }, series: c.series.map((s) => ({ ...s, val: ref(s.val), cat: s.cat && ref(s.cat), name: typeof s.name === 'object' ? ref(s.name) : s.name })) };
+}
 
 export const MAX_SHEET_NAME = 31;
 
@@ -198,10 +243,12 @@ export class Sheet implements SheetLike {
   hyperlinks: Hyperlink[] = [];
   comments: CellComment[] = [];
   validations: DataValidation[] = [];
+  charts: Chart[] = [];
   freezeRows = 0;
   freezeCols = 0;
   tabColor?: string;
   filter?: AutoFilter;
+  hidden = false;
   showGrid = true;
   // view state kept per sheet
   sel = { r: 0, c: 0, r2: 0, c2: 0 };
@@ -266,10 +313,12 @@ interface SheetSnap {
   hyperlinks: Hyperlink[];
   comments: CellComment[];
   validations: DataValidation[];
+  charts: Chart[];
   freezeRows: number;
   freezeCols: number;
   tabColor?: string;
-  filter?: { rect: Rect; cols: [number, string[]][] };
+  hidden: boolean;
+  filter?: { rect: Rect; cols: [number, string[]][]; sizes?: [number, number][] };
 }
 interface WbSnap {
   sheets: SheetSnap[];
@@ -305,6 +354,7 @@ export class Workbook implements WbLike {
   private sheetsById = new Map<number, Sheet>();
   private nextSheetId = 1;
   nextRuleId = 1;
+  nextChartId = 1;
   dataVersion = 0;
   // dependency graph
   private deps = new Map<number, DepRec>();
@@ -312,6 +362,9 @@ export class Workbook implements WbLike {
   private rangeBuckets = new Map<number, Set<RangeDep>>();
   private tallRanges = new Map<number, Set<RangeDep>>();
   private volatileSet = new Set<number>();
+  private dynSet = new Set<number>(); // INDIRECT / OFFSET formulas
+  private spills = new Map<number, { rows: number; cols: number; ok: boolean }>(); // array formulas by full key
+  private spillChanged: number[] = [];
   private nameAstCache = new Map<string, Node | null>();
   // history
   private undoStack: HistoryEntry[] = [];
@@ -415,7 +468,17 @@ export class Workbook implements WbLike {
   begin(label: string, meta = false): void {
     if (this.tx) {
       this.tx.depth++;
-      if (meta && !this.tx.meta) this.tx.meta = this.snapshot();
+      if (meta && !this.tx.meta) {
+        // the snapshot must show the workbook as it was before this whole step
+        const snap = this.snapshot();
+        const byId = new Map(snap.sheets.map((s) => [s.sheet.id, s]));
+        for (const [k, prev] of this.tx.journal) {
+          const cells = byId.get(Math.floor(k / SHEET_BASE))?.cells;
+          if (prev) cells?.set(k % SHEET_BASE, prev);
+          else cells?.delete(k % SHEET_BASE);
+        }
+        this.tx.meta = snap;
+      }
       return;
     }
     this.tx = { label, journal: new Map(), depth: 1, meta: meta ? this.snapshot() : undefined };
@@ -536,10 +599,12 @@ export class Workbook implements WbLike {
         hyperlinks: s.hyperlinks.map((h) => ({ ...h, rect: { ...h.rect } })),
         comments: s.comments.map((c) => ({ ...c })),
         validations: s.validations.map((v) => ({ ...v, rects: v.rects.map((x) => ({ ...x })) })),
+        charts: s.charts.map(cloneChart),
         freezeRows: s.freezeRows,
         freezeCols: s.freezeCols,
         tabColor: s.tabColor,
-        filter: s.filter ? { rect: { ...s.filter.rect }, cols: Array.from(s.filter.cols).map(([k, v]) => [k, Array.from(v)] as [number, string[]]) } : undefined,
+        hidden: s.hidden,
+        filter: s.filter ? { rect: { ...s.filter.rect }, cols: Array.from(s.filter.cols).map(([k, v]) => [k, Array.from(v)] as [number, string[]]), sizes: s.filter.sizes && Array.from(s.filter.sizes) } : undefined,
       })),
       names: Array.from(this.names.entries()).map(([k, v]) => [k, { ...v }]),
     };
@@ -558,10 +623,12 @@ export class Workbook implements WbLike {
       s.hyperlinks = ss.hyperlinks.map((h) => ({ ...h, rect: { ...h.rect } }));
       s.comments = ss.comments.map((c) => ({ ...c }));
       s.validations = ss.validations.map((v) => ({ ...v, rects: v.rects.map((x) => ({ ...x })) }));
+      s.charts = ss.charts.map(cloneChart);
       s.freezeRows = ss.freezeRows;
       s.freezeCols = ss.freezeCols;
       s.tabColor = ss.tabColor;
-      s.filter = ss.filter ? { rect: { ...ss.filter.rect }, cols: new Map(ss.filter.cols.map(([k, v]) => [k, new Set(v)])) } : undefined;
+      s.hidden = ss.hidden;
+      s.filter = ss.filter ? { rect: { ...ss.filter.rect }, cols: new Map(ss.filter.cols.map(([k, v]) => [k, new Set(v)])), sizes: ss.filter.sizes && new Map(ss.filter.sizes) } : undefined;
       s.recomputeBounds();
       this.sheetsById.set(s.id, s);
       return s;
@@ -602,6 +669,11 @@ export class Workbook implements WbLike {
   setCell(sheet: Sheet, r: number, c: number, cell: Cell | undefined): void {
     const ck = cellKey(r, c);
     const fk = sheet.id * SHEET_BASE + ck;
+    if (cell?.sp !== undefined) {
+      // a spilled value copied or moved elsewhere becomes a plain value
+      const cur = sheet.cells.get(ck);
+      if (cell.f !== undefined || cur?.sp !== cell.sp || cur.v !== cell.v) cell = { v: cell.v, f: cell.f, s: cell.s };
+    }
     if (this.tx && !this.tx.journal.has(fk)) this.tx.journal.set(fk, sheet.cells.get(ck));
     if (this.tx) {
       this.tx.sheetId = sheet.id;
@@ -647,7 +719,7 @@ export class Workbook implements WbLike {
     if (!cell.ast) return;
     const refs: DepRef[] = [];
     const names: string[] = [];
-    const vol = { v: false };
+    const vol: { v: boolean; dyn?: boolean } = { v: false };
     collectRefs(cell.ast, refs, names, vol);
     const seenNames = new Set<string>();
     const addNames = (list: string[], depth: number) => {
@@ -666,6 +738,7 @@ export class Workbook implements WbLike {
     };
     addNames(names, 0);
     if (vol.v) this.volatileSet.add(fk);
+    if (vol.dyn) this.dynSet.add(fk);
     for (const ref of refs) {
       const sh = ref.sheet === undefined ? sheet : this.sheetByName(ref.sheet);
       if (!sh) continue;
@@ -700,6 +773,7 @@ export class Workbook implements WbLike {
     if (!rec) return;
     this.deps.delete(fk);
     this.volatileSet.delete(fk);
+    this.dynSet.delete(fk);
     for (const pk of rec.pts) {
       const set = this.pointDeps.get(pk);
       if (set) {
@@ -729,6 +803,7 @@ export class Workbook implements WbLike {
     this.rangeBuckets.clear();
     this.tallRanges.clear();
     this.volatileSet.clear();
+    this.dynSet.clear();
     for (const s of this.sheets)
       for (const [ck, cell] of s.cells) {
         if (cell.f === undefined) continue;
@@ -769,13 +844,27 @@ export class Workbook implements WbLike {
     const changed = this.pending;
     this.pending = [];
     if (this.autoCalc) this.recalc(changed);
+    else for (const k of changed) this.evalFormulaCell(k, false); // manual mode still works out what was just typed
   }
 
   /** Recalculate everything (after open, structural changes, or manual F9). */
   recalcAll(): void {
     const dirty = new Set<number>();
-    for (const s of this.sheets) for (const [ck, cell] of s.cells) if (cell.f !== undefined) dirty.add(s.id * SHEET_BASE + ck);
+    this.spills.clear();
+    for (const s of this.sheets) {
+      let dropped = false;
+      for (const [ck, cell] of s.cells) {
+        if (cell.f !== undefined) dirty.add(s.id * SHEET_BASE + ck);
+        else if (cell.sp !== undefined) {
+          if (cell.s) s.cells.set(ck, { v: null, s: cell.s });
+          else s.cells.delete(ck);
+          dropped = true;
+        }
+      }
+      if (dropped) s.recomputeBounds();
+    }
     this.evalDirty(dirty);
+    this.settle();
     this.dataVersion++;
   }
 
@@ -794,8 +883,131 @@ export class Workbook implements WbLike {
       else queue.push(k);
     }
     for (const k of this.volatileSet) add(k);
+    for (const [fk, sp] of this.spills) {
+      const sid = Math.floor(fk / SHEET_BASE);
+      const ck = fk % SHEET_BASE;
+      if (this.sheetsById.get(sid)?.cells.get(ck)?.f === undefined) {
+        this.clearSpill(fk); // the formula is gone, so its results go too
+        continue;
+      }
+      const r = keyRow(ck);
+      const c = keyCol(ck);
+      for (const k of changed) {
+        if (Math.floor(k / SHEET_BASE) !== sid) continue;
+        const dr = keyRow(k % SHEET_BASE) - r;
+        const dc = keyCol(k % SHEET_BASE) - c;
+        if (dr >= 0 && dc >= 0 && dr < sp.rows && dc < sp.cols) {
+          add(fk); // something was typed over (or cleared from) the spill area
+          break;
+        }
+      }
+    }
     for (let qi = 0; qi < queue.length; qi++) this.dependentsOf(queue[qi], add);
     this.evalDirty(dirty);
+    this.settle();
+  }
+
+  /** Update formulas that read spilled cells or INDIRECT/OFFSET targets, which only become known while calculating. */
+  private settle(): void {
+    for (let pass = 0; pass < 50; pass++) {
+      const changed = this.spillChanged;
+      this.spillChanged = [];
+      if (pass < 10)
+        for (const fk of this.dynSet) {
+          const cell = this.sheetsById.get(Math.floor(fk / SHEET_BASE))?.cells.get(fk % SHEET_BASE);
+          const before = cell?.v;
+          if (before === E.CIRC) continue;
+          this.evalFormulaCell(fk, false);
+          if (cell && cell.v !== before) changed.push(fk);
+        }
+      if (!changed.length && !this.spillChanged.length) return;
+      changed.push(...this.spillChanged.splice(0));
+      const dirty = new Set<number>();
+      const queue = changed;
+      const add = (k: number) => {
+        if (dirty.has(k)) return;
+        dirty.add(k);
+        queue.push(k);
+      };
+      for (let qi = 0; qi < queue.length; qi++) this.dependentsOf(queue[qi], add);
+      this.evalDirty(dirty);
+    }
+    this.spillChanged = [];
+  }
+
+  spillSize(sheet: SheetLike, r: number, c: number): { rows: number; cols: number } | undefined {
+    const sp = this.spills.get(sheet.id * SHEET_BASE + cellKey(r, c));
+    return sp?.ok ? sp : undefined;
+  }
+
+  /** The array formula whose results cover this cell, if the cell is one of them. */
+  spillAnchor(sheet: Sheet, r: number, c: number): { r: number; c: number } | undefined {
+    const sp = sheet.get(r, c)?.sp;
+    return sp === undefined ? undefined : { r: keyRow(sp), c: keyCol(sp) };
+  }
+
+  private clearSpill(fk: number, keep?: { rows: number; cols: number }): void {
+    const old = this.spills.get(fk);
+    this.spills.delete(fk);
+    const sheet = this.sheetsById.get(Math.floor(fk / SHEET_BASE));
+    if (!old?.ok || !sheet) return;
+    const ck = fk % SHEET_BASE;
+    let dropped = false;
+    for (let i = 0; i < old.rows; i++)
+      for (let j = 0; j < old.cols; j++) {
+        if (keep && i < keep.rows && j < keep.cols) continue;
+        const k = ck + i * MAX_COLS + j;
+        const cell = sheet.cells.get(k);
+        if (!cell || cell.sp !== ck) continue;
+        if (cell.s) sheet.cells.set(k, { v: null, s: cell.s });
+        else sheet.cells.delete(k);
+        this.spillChanged.push(sheet.id * SHEET_BASE + k);
+        dropped = true;
+      }
+    if (dropped) sheet.recomputeBounds();
+  }
+
+  /** Store a formula result; arrays fill the cells below and to the right, or give #SPILL! when something is in the way. */
+  private storeResult(sheet: Sheet, fk: number, cell: Cell, res: Value | ArrVal): void {
+    if (res === null || typeof res !== 'object' || res instanceof FErr) {
+      if (this.spills.has(fk)) this.clearSpill(fk);
+      cell.v = res;
+      return;
+    }
+    const ck = fk % SHEET_BASE;
+    const r = keyRow(ck);
+    const c = keyCol(ck);
+    const rows = res.rows.length;
+    const cols = res.rows[0].length;
+    let ok = r + rows <= MAX_ROWS && c + cols <= MAX_COLS && !sheet.merges.some((m) => m.r1 < r + rows && m.r2 >= r && m.c1 < c + cols && m.c2 >= c);
+    for (let i = 0; ok && i < rows; i++)
+      for (let j = 0; ok && j < cols; j++) {
+        if (!i && !j) continue;
+        const x = sheet.cells.get(ck + i * MAX_COLS + j);
+        if (x && x.sp !== ck && (x.v !== null || x.f !== undefined)) ok = false;
+      }
+    this.clearSpill(fk, ok ? { rows, cols } : undefined);
+    this.spills.set(fk, { rows, cols, ok });
+    if (!ok) {
+      cell.v = E.SPILL;
+      return;
+    }
+    cell.v = res.rows[0][0];
+    let any = false;
+    for (let i = 0; i < rows; i++)
+      for (let j = 0; j < cols; j++) {
+        if (!i && !j) continue;
+        const k = ck + i * MAX_COLS + j;
+        const old = sheet.cells.get(k);
+        const v = res.rows[i][j];
+        if (old && old.sp === ck && old.v === v) continue;
+        sheet.cells.set(k, { v, s: old?.s, sp: ck });
+        this.spillChanged.push(sheet.id * SHEET_BASE + k);
+        any = true;
+      }
+    if (any) this.spillChanged.push(fk); // A1# reads the whole area
+    if (r + rows - 1 > sheet.maxRow) sheet.maxRow = r + rows - 1;
+    if (c + cols - 1 > sheet.maxCol) sheet.maxCol = c + cols - 1;
   }
 
   private evalDirty(dirty: Set<number>): void {
@@ -864,7 +1076,7 @@ export class Workbook implements WbLike {
     const cell = sheet.cells.get(ck);
     if (!cell || cell.f === undefined) return;
     if (isCirc) {
-      cell.v = E.CIRC;
+      this.storeResult(sheet, fk, cell, E.CIRC);
       return;
     }
     if (cell.ast === undefined) {
@@ -875,14 +1087,14 @@ export class Workbook implements WbLike {
       }
     }
     if (!cell.ast) {
-      cell.v = E.NAME;
+      this.storeResult(sheet, fk, cell, E.NAME);
       return;
     }
     const ctx: Ctx = { wb: this, sheet, row: keyRow(ck), col: keyCol(ck) };
     try {
-      cell.v = evaluate(cell.ast, ctx);
+      this.storeResult(sheet, fk, cell, evaluateArray(cell.ast, ctx));
     } catch {
-      cell.v = E.VALUE;
+      this.storeResult(sheet, fk, cell, E.VALUE);
     }
   }
 

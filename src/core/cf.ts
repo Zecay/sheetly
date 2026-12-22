@@ -12,6 +12,18 @@ export interface CFResult {
   bold?: boolean;
   italic?: boolean;
   bar?: { pct: number; color: string };
+  icon?: { set: string; i: number; hideValue: boolean };
+}
+
+/** Number of icons in an icon set ("3Arrows" -> 3). */
+export function iconCount(set: string): number {
+  const n = parseInt(set, 10);
+  return n >= 3 && n <= 5 ? n : 3;
+}
+
+/** Default thresholds Excel uses for a new icon set: equal percent steps. */
+export function defaultThresholds(n: number): CFRule['thresholds'] {
+  return Array.from({ length: n }, (_, k) => ({ type: 'percent' as const, val: String(Math.round((k * 100) / n)) }));
 }
 
 interface RuleStats {
@@ -141,9 +153,36 @@ export class CFEngine {
       if (res.bold && out.bold === undefined) out.bold = res.bold;
       if (res.italic && out.italic === undefined) out.italic = res.italic;
       if (res.bar && !out.bar) out.bar = res.bar;
+      if (res.icon && !out.icon) out.icon = res.icon;
       if (rule.stop) break;
     }
     return out;
+  }
+
+  private thresholdValue(sheet: Sheet, t: NonNullable<CFRule['thresholds']>[number], st: RuleStats, r: number, c: number): number | null {
+    if (t.type === 'percent') {
+      const p = parseFloat(t.val);
+      return Number.isFinite(p) ? st.min + ((st.max - st.min) * p) / 100 : null;
+    }
+    if (t.type === 'percentile') {
+      const p = parseFloat(t.val);
+      const a = st.sorted ?? [];
+      if (!Number.isFinite(p) || !a.length) return null;
+      const pos = ((a.length - 1) * Math.min(100, Math.max(0, p))) / 100;
+      const lo = Math.floor(pos);
+      return a[lo] + (a[Math.min(a.length - 1, lo + 1)] - a[lo]) * (pos - lo);
+    }
+    const n = Number(t.val);
+    if (t.type === 'num' && Number.isFinite(n)) return n;
+    // a formula (or a non-numeric "num"): evaluate it like a formula rule
+    const ast = parseCached(t.val.replace(/^=/, ''));
+    if (!ast) return null;
+    try {
+      const res = evaluate(ast, { wb: this.wb, sheet, row: r, col: c });
+      return typeof res === 'number' ? res : null;
+    } catch {
+      return null;
+    }
   }
 
   private applyRule(sheet: Sheet, rule: CFRule, r: number, c: number, v: Value): CFResult | null {
@@ -235,6 +274,23 @@ export class CFEngine {
         const lo = Math.min(0, st.min);
         const pct = st.max === lo ? 1 : Math.max(0.03, (v - lo) / (st.max - lo));
         return { bar: { pct: Math.min(1, pct), color: rule.barColor ?? '#638ec6' } };
+      }
+      case 'icons': {
+        if (typeof v !== 'number') return null;
+        const set = rule.iconSet ?? '3TrafficLights1';
+        const n = iconCount(set);
+        const st = this.statsFor(sheet, rule);
+        const th = rule.thresholds && rule.thresholds.length === n ? rule.thresholds : defaultThresholds(n)!;
+        let i = 0;
+        for (let k = n - 1; k >= 1; k--) {
+          const t = this.thresholdValue(sheet, th[k], st, r, c);
+          if (t === null) continue;
+          if (th[k].gt ? v > t : v >= t) {
+            i = k;
+            break;
+          }
+        }
+        return { icon: { set, i: rule.reverse ? n - 1 - i : i, hideValue: !!rule.iconOnly } };
       }
     }
     return null;

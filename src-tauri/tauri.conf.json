@@ -35,7 +35,10 @@
     "fileAssociations": [
       { "ext": ["xlsx"], "name": "Spreadsheet", "description": "Excel workbook", "role": "Editor" },
       { "ext": ["csv"], "name": "Spreadsheet", "description": "CSV file", "role": "Editor" },
-      { "ext": ["sheetly"], "name": "Spreadsheet", "description": "Sheetly workbook", "role": "Editor" }
+      { "ext": ["sheetly"], "name": "Spreadsheet", "description": "Sheetly workbook", "role": "Editor" },
+      { "ext": ["ods"], "name": "Spreadsheet", "description": "OpenDocument spreadsheet", "role": "Editor" },
+      { "ext": ["xls"], "name": "Spreadsheet", "description": "Excel 97-2003 workbook", "role": "Editor" },
+      { "ext": ["tsv"], "name": "Spreadsheet", "description": "Tab-separated values", "role": "Editor" }
     ],
     "windows": {
       "nsis": { "installMode": "currentUser" }

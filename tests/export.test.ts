@@ -137,7 +137,8 @@ describe('export formats', () => {
     expect(toOpenFormula('SUM(A1:B2,$C$3)')).toBe('of:=SUM([.A1:.B2];[.$C$3])');
     expect(toOpenFormula("'My Sheet'!A1+Sheet1!B2")).toBe("of:=['My Sheet'.A1]+['Sheet1'.B2]");
     expect(toOpenFormula('IF(TRUE,"a""b",1)')).toBe('of:=IF(TRUE();"a""b";1)');
-    expect(toOpenFormula('{1,2}')).toBeNull();
+    expect(toOpenFormula('{1,2;3,4}')).toBe('of:={1;2|3;4}');
+    expect(toOpenFormula('A1#')).toBeNull();
   });
 
   it('writes a valid ODS package', () => {

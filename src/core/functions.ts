@@ -2,36 +2,36 @@
 import { formatValue, FILL_MARK } from './numfmt';
 import {
   Arg, Ctx, FUNCS, FuncDef, RangeVal, clampRange, compareValues, evalNode, forEachCell, getCellValue, isArr, isRange,
-  numToStr, parseDateText, scalar, toBool, toMatrix, toNum, toStr, monthIndex, parseNumberText,
+  isMulti, mapArrays, numToStr, parseDateText, scalar, toBool, toMatrix, toNum, toStr, monthIndex, parseNumberText,
 } from './eval';
 import { E, FErr, Value, isErr, nowSerial, serialToTime, serialToYmd, todaySerial, weekdayOf, ymdToSerial } from './values';
 import type { Node } from './parser';
 import { MAX_COLS, MAX_ROWS, keyCol, keyRow } from './addr';
 
-type Opts = Partial<Pick<FuncDef, 'volatile' | 'noScalar'>>;
+type Opts = Partial<Pick<FuncDef, 'volatile' | 'noScalar' | 'array'>>;
 
-function def(name: string, min: number, max: number, sig: string, desc: string, fn: (a: Arg[], c: Ctx) => Arg, opts: Opts = {}) {
+export function def(name: string, min: number, max: number, sig: string, desc: string, fn: (a: Arg[], c: Ctx) => Arg, opts: Opts = {}) {
   FUNCS.set(name, { name, min, max, sig, desc, fn, ...opts });
 }
-function lazy(name: string, min: number, max: number, sig: string, desc: string, l: (a: Node[], c: Ctx, ev: (n: Node) => Arg) => Arg) {
+export function lazy(name: string, min: number, max: number, sig: string, desc: string, l: (a: Node[], c: Ctx, ev: (n: Node) => Arg) => Arg) {
   FUNCS.set(name, { name, min, max, sig, desc, lazy: l });
 }
-const INF = Infinity;
+export const INF = Infinity;
 
 // ---------- helpers ----------
 
 /** Scalar (implicit-intersection) value of an argument. */
-const sv = (a: Arg, c: Ctx): Value => scalar(a, c);
+export const sv = (a: Arg, c: Ctx): Value => scalar(a, c);
 
-function num(a: Arg, c: Ctx): number | FErr {
+export function num(a: Arg, c: Ctx): number | FErr {
   return toNum(sv(a, c));
 }
-function str(a: Arg, c: Ctx): string | FErr {
+export function str(a: Arg, c: Ctx): string | FErr {
   return toStr(sv(a, c));
 }
 
 /** Numbers from args following SUM/AVERAGE rules. */
-function collectNums(args: Arg[], c: Ctx): number[] | FErr {
+export function collectNums(args: Arg[], c: Ctx): number[] | FErr {
   const out: number[] = [];
   let err: FErr | null = null;
   for (const a of args) {
@@ -63,7 +63,7 @@ function collectNums(args: Arg[], c: Ctx): number[] | FErr {
   return out;
 }
 
-function wildcardRe(p: string): RegExp {
+export function wildcardRe(p: string): RegExp {
   let re = '^';
   for (let i = 0; i < p.length; i++) {
     const ch = p[i];
@@ -77,9 +77,12 @@ function wildcardRe(p: string): RegExp {
 }
 
 export function makeCriteria(crit: Value): (v: Value) => boolean {
-  if (typeof crit === 'number') return (v) => typeof v === 'number' && v === crit;
+  if (crit === null) crit = 0; // an empty criteria cell means 0
+  if (typeof crit === 'number') {
+    const n = crit;
+    return (v) => v === n || (typeof v === 'string' && parseNumberText(v) === n);
+  }
   if (typeof crit === 'boolean') return (v) => v === crit;
-  if (crit === null) return (v) => v === null || v === 0 ? v === null : false;
   if (crit instanceof FErr) return (v) => v instanceof FErr && v.code === crit.code;
   let op = '=';
   let rest = crit;
@@ -93,6 +96,7 @@ export function makeCriteria(crit: Value): (v: Value) => boolean {
   const target = asNum ?? asDate;
   if (target !== null && rest.trim() !== '') {
     return (v) => {
+      if (typeof v === 'string' && (op === '=' || op === '<>') && parseNumberText(v) === target) return op === '=';
       if (typeof v !== 'number') {
         if (op === '<>') return true;
         return false;
@@ -135,13 +139,13 @@ export function makeCriteria(crit: Value): (v: Value) => boolean {
   };
 }
 
-function needRange(a: Arg): RangeVal | FErr {
+export function needRange(a: Arg): RangeVal | FErr {
   if (isRange(a)) return a;
   return E.VALUE;
 }
 
 /** Iterate cells matched by (range, criteria) pairs. cb receives the offset (row,col) inside the range. */
-function matchIf(pairs: [Arg, Arg][], c: Ctx, cb: (dr: number, dc: number) => void): FErr | null {
+function matchIf(pairs: [Arg, Arg][], c: Ctx, cb: (dr: number, dc: number) => void, opts: { target?: RangeVal; rest?: (n: number) => void } = {}): FErr | null {
   const preds: { r: RangeVal; f: (v: Value) => boolean }[] = [];
   let rows = -1;
   let cols = -1;
@@ -161,7 +165,7 @@ function matchIf(pairs: [Arg, Arg][], c: Ctx, cb: (dr: number, dc: number) => vo
   const first = preds[0];
   const needsEmpties = pairs.some(([, ca]) => {
     const cv = sv(ca, c);
-    return cv === null || cv === '' || (typeof cv === 'string' && /^(=|<>)$/.test(cv)) || (typeof cv === 'string' && cv.startsWith('<>'));
+    return cv === '' || (typeof cv === 'string' && /^(=|<>)$/.test(cv)) || (typeof cv === 'string' && cv.startsWith('<>'));
   });
   const visit = (dr: number, dc: number) => {
     for (const p of preds) {
@@ -182,6 +186,16 @@ function matchIf(pairs: [Arg, Arg][], c: Ctx, cb: (dr: number, dc: number) => vo
     }
     hits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     for (const [dr, dc] of hits) visit(dr, dc);
+    return null;
+  }
+  if (needsEmpties) {
+    // empty cells can match too: walk as far as any range involved has data, then count the empty remainder
+    const all = [...preds.map((p) => p.r), ...(opts.target ? [opts.target] : [])];
+    const dr2 = Math.min(rows, Math.max(-1, ...all.map((x) => x.sheet.maxRow - x.r1)));
+    const dc2 = Math.min(cols, Math.max(-1, ...all.map((x) => x.sheet.maxCol - x.c1)));
+    if ((dr2 + 1) * (dc2 + 1) > 5_000_000) return E.VALUE;
+    for (let dr = 0; dr <= dr2; dr++) for (let dc = 0; dc <= dc2; dc++) visit(dr, dc);
+    if (opts.rest && preds.every((p) => p.f(null))) opts.rest(area - (dr2 + 1) * (dc2 + 1));
     return null;
   }
   // dense walk limited to the populated extent of the first range
@@ -261,11 +275,12 @@ def('MODE', 1, INF, 'number1, [number2], ...', 'Returns the most frequent value 
   for (const x of n) {
     const k = (cnt.get(x) ?? 0) + 1;
     cnt.set(x, k);
+  }
+  for (const [x, k] of cnt)
     if (k > best) {
       best = k;
       bv = x;
     }
-  }
   return best < 2 || bv === null ? E.NA : bv;
 });
 const variance = (n: number[], sample: boolean): number | FErr => {
@@ -357,8 +372,7 @@ def('TRUNC', 1, 2, 'number, [num_digits]', 'Truncates a number to an integer.', 
   if (x instanceof FErr) return x;
   const d = a[1] === undefined ? 0 : num(a[1], c);
   if (d instanceof FErr) return d;
-  const p = Math.pow(10, Math.trunc(d));
-  return Math.trunc(x * p) / p;
+  return roundTo(x, Math.trunc(d), 'down');
 });
 def('MOD', 2, 2, 'number, divisor', 'Returns the remainder after a number is divided by a divisor.', (a, c) => {
   const x = num(a[0], c);
@@ -413,7 +427,7 @@ for (const [n, f] of [['SIN', Math.sin], ['COS', Math.cos], ['TAN', Math.tan], [
   });
 }
 
-function roundTo(x: number, d: number, mode: 'near' | 'up' | 'down'): number {
+export function roundTo(x: number, d: number, mode: 'near' | 'up' | 'down'): number {
   const p = Math.pow(10, d);
   const sgn = x < 0 ? -1 : 1;
   const ax = Math.abs(x);
@@ -445,15 +459,17 @@ def('CEILING', 1, 2, 'number, [significance]', 'Rounds a number up to the neares
   const s = a[1] === undefined ? 1 : num(a[1], c);
   if (s instanceof FErr) return s;
   if (s === 0) return 0;
-  return Math.ceil(x / s - 1e-12) * s;
+  if (x > 0 && s < 0) return E.NUM;
+  return parseFloat((Math.ceil(x / s - 1e-12) * s).toPrecision(15));
 });
 def('FLOOR', 1, 2, 'number, [significance]', 'Rounds a number down to the nearest multiple of significance.', (a, c) => {
   const x = num(a[0], c);
   if (x instanceof FErr) return x;
   const s = a[1] === undefined ? 1 : num(a[1], c);
   if (s instanceof FErr) return s;
-  if (s === 0) return 0;
-  return Math.floor(x / s + 1e-12) * s;
+  if (s === 0) return x === 0 ? 0 : E.DIV0;
+  if (x > 0 && s < 0) return E.NUM;
+  return parseFloat((Math.floor(x / s + 1e-12) * s).toPrecision(15));
 });
 def('RAND', 0, 0, '', 'Returns a random number between 0 and 1.', () => Math.random(), { volatile: true });
 def('RANDBETWEEN', 2, 2, 'bottom, top', 'Returns a random integer between the numbers you specify.', (a, c) => {
@@ -503,7 +519,7 @@ def('SUMPRODUCT', 1, INF, 'array1, [array2], ...', 'Returns the sum of the produ
 
 def('COUNTIF', 2, 2, 'range, criteria', 'Counts the number of cells that meet a criterion.', (a, c) => {
   let n = 0;
-  const e = matchIf([[a[0], a[1]]], c, () => { n++; });
+  const e = matchIf([[a[0], a[1]]], c, () => { n++; }, { rest: (k) => { n += k; } });
   return e ?? n;
 });
 def('COUNTIFS', 2, INF, 'criteria_range1, criteria1, ...', 'Counts the cells that meet multiple criteria.', (a, c) => {
@@ -511,7 +527,7 @@ def('COUNTIFS', 2, INF, 'criteria_range1, criteria1, ...', 'Counts the cells tha
   const pairs: [Arg, Arg][] = [];
   for (let i = 0; i < a.length; i += 2) pairs.push([a[i], a[i + 1]]);
   let n = 0;
-  const e = matchIf(pairs, c, () => { n++; });
+  const e = matchIf(pairs, c, () => { n++; }, { rest: (k) => { n += k; } });
   return e ?? n;
 });
 function sumLike(name: string, withIfs: boolean, kind: 'sum' | 'avg' | 'min' | 'max') {
@@ -553,7 +569,7 @@ function sumLike(name: string, withIfs: boolean, kind: 'sum' | 'avg' | 'min' | '
       cnt++;
       if (v < mn) mn = v;
       if (v > mx) mx = v;
-    });
+    }, { target: tr });
     if (e) return e;
     if (err) return err;
     switch (kind) {
@@ -573,8 +589,18 @@ sumLike('MAXIFS', true, 'max');
 
 // ---------- logical ----------
 
+/** IF over a whole array: pick per element, stretching single values. */
+function pickArray(t: Arg, yes: () => Arg, no: () => Arg, test: (v: Value) => boolean | FErr): Arg {
+  const parts = [t, yes(), no()];
+  return mapArrays(parts, parts.map((p) => isRange(p) || isArr(p)), ([x, y, n]) => {
+    const b = test(x as Value);
+    return b instanceof FErr ? b : ((b ? y : n) as Value);
+  });
+}
 lazy('IF', 2, 3, 'logical_test, value_if_true, [value_if_false]', 'Checks a condition and returns one value if TRUE, another if FALSE.', (a, c, ev) => {
-  const t = sv(ev(a[0]), c);
+  const cond = ev(a[0]);
+  if (isMulti(cond)) return pickArray(cond, () => ev(a[1]), () => (a[2] === undefined ? false : ev(a[2])), toBool);
+  const t = sv(cond, c);
   const b = toBool(t);
   if (b instanceof FErr) return b;
   if (b) return ev(a[1]);
@@ -592,11 +618,13 @@ lazy('IFS', 2, INF, 'logical_test1, value_if_true1, ...', 'Checks multiple condi
 lazy('IFERROR', 2, 2, 'value, value_if_error', 'Returns a value you specify if a formula evaluates to an error.', (a, c, ev) => {
   const v = ev(a[0]);
   const s = isRange(v) || isArr(v) ? sv(v, c) : v;
+  if (isMulti(v)) return pickArray(v, () => ev(a[1]), () => v, (x) => x instanceof FErr);
   return s instanceof FErr ? ev(a[1]) : v;
 });
 lazy('IFNA', 2, 2, 'value, value_if_na', 'Returns a value you specify if the formula returns #N/A.', (a, c, ev) => {
   const v = ev(a[0]);
   const s = isRange(v) || isArr(v) ? sv(v, c) : v;
+  if (isMulti(v)) return pickArray(v, () => ev(a[1]), () => v, (x) => x === E.NA);
   return s instanceof FErr && s.code === '#N/A' ? ev(a[1]) : v;
 });
 lazy('CHOOSE', 2, INF, 'index_num, value1, [value2], ...', 'Chooses a value from a list of values.', (a, c, ev) => {
@@ -748,7 +776,7 @@ def('RIGHT', 1, 2, 'text, [num_chars]', 'Returns the rightmost characters from a
   const n = a[1] === undefined ? 1 : num(a[1], c);
   if (n instanceof FErr) return n;
   if (n < 0) return E.VALUE;
-  return n === 0 ? '' : s.slice(-Math.floor(n));
+  return n < 1 ? '' : s.slice(-Math.floor(n));
 });
 def('MID', 3, 3, 'text, start_num, num_chars', 'Returns a specific number of characters from a text string.', (a, c) => {
   const s = str(a[0], c);
@@ -812,8 +840,8 @@ def('CODE', 1, 1, 'text', 'Returns a numeric code for the first character in a t
 def('VALUE', 1, 1, 'text', 'Converts a text argument to a number.', (a, c) => {
   const v = sv(a[0], c);
   if (typeof v === 'number') return v;
-  const n = toNum(v);
-  return n;
+  if (typeof v === 'boolean') return E.VALUE;
+  return toNum(v);
 });
 def('FIND', 2, 3, 'find_text, within_text, [start_num]', 'Finds one text value within another (case-sensitive).', (a, c) => {
   const f = str(a[0], c);
@@ -883,7 +911,11 @@ def('TEXT', 2, 2, 'value, format_text', 'Formats a number and converts it to tex
 def('NUMBERVALUE', 1, 3, 'text, [decimal_separator], [group_separator]', 'Converts text to number in a locale-independent way.', (a, c) => {
   const s = str(a[0], c);
   if (s instanceof FErr) return s;
-  const n = parseNumberText(s.replace(/\s/g, ''));
+  const dec = a[1] === undefined ? '.' : str(a[1], c);
+  const grp = a[2] === undefined ? ',' : str(a[2], c);
+  if (dec instanceof FErr) return dec;
+  if (grp instanceof FErr) return grp;
+  const n = parseNumberText(s.replace(/\s/g, '').split(grp[0] ?? ',').join('').replace(dec[0] ?? '.', '.'));
   return n ?? E.VALUE;
 });
 
@@ -914,7 +946,7 @@ def('TIME', 3, 3, 'hour, minute, second', 'Returns the serial number of a partic
   const t = (h * 3600 + m * 60 + s) / 86400;
   return t < 0 ? E.NUM : t - Math.floor(t);
 });
-function dateArg(a: Arg, c: Ctx): number | FErr {
+export function dateArg(a: Arg, c: Ctx): number | FErr {
   const v = sv(a, c);
   const n = toNum(v);
   if (n instanceof FErr) return n;
@@ -954,6 +986,7 @@ def('WEEKDAY', 1, 2, 'serial_number, [return_type]', 'Converts a serial number t
   if (t === 1) return w + 1;
   if (t === 2) return ((w + 6) % 7) + 1;
   if (t === 3) return (w + 6) % 7;
+  if (t >= 11 && t <= 17) return ((w - (Math.floor(t) - 10) + 7) % 7) + 1;
   return E.NUM;
 });
 def('DATEVALUE', 1, 1, 'date_text', 'Converts a date in the form of text to a serial number.', (a, c) => {
@@ -1018,21 +1051,26 @@ def('DATEDIF', 3, 3, 'start_date, end_date, unit', 'Calculates the difference be
       return d;
     }
     case 'YM': return ((months % 12) + 12) % 12;
+    case 'YD': {
+      let start = ymdToSerial(b1.y, a1.m, a1.d);
+      if (start > Math.floor(e)) start = ymdToSerial(b1.y - 1, a1.m, a1.d);
+      return Math.floor(e) - start;
+    }
     default: return E.NUM;
   }
 });
 
 // ---------- lookup & reference ----------
 
-function wantRange(a: Arg): RangeVal | Value[][] {
+export function wantRange(a: Arg): RangeVal | Value[][] {
   if (isRange(a)) return a;
   return toMatrix(a);
 }
-function cellAt(src: RangeVal | Value[][], r: number, c: number): Value {
+export function cellAt(src: RangeVal | Value[][], r: number, c: number): Value {
   if (Array.isArray(src)) return src[r]?.[c] ?? null;
   return getCellValue(src.sheet, src.r1 + r, src.c1 + c);
 }
-function dimsOf(src: RangeVal | Value[][]): { rows: number; cols: number } {
+export function dimsOf(src: RangeVal | Value[][]): { rows: number; cols: number } {
   if (Array.isArray(src)) return { rows: src.length, cols: src[0]?.length ?? 0 };
   return { rows: src.r2 - src.r1 + 1, cols: src.c2 - src.c1 + 1 };
 }
@@ -1098,7 +1136,7 @@ function lookupCore(
 }
 
 def('VLOOKUP', 3, 4, 'lookup_value, table_array, col_index_num, [range_lookup]', 'Looks for a value in the leftmost column of a table, and then returns a value in the same row from a column you specify.', (a, c) => {
-  const x = sv(a[0], c);
+  const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
   const t = wantRange(a[1]);
   const ci = num(a[2], c);
@@ -1114,7 +1152,7 @@ def('VLOOKUP', 3, 4, 'lookup_value, table_array, col_index_num, [range_lookup]',
   return v === null ? 0 : v;
 });
 def('HLOOKUP', 3, 4, 'lookup_value, table_array, row_index_num, [range_lookup]', 'Looks in the top row of a table and returns the value in the same column from a row you specify.', (a, c) => {
-  const x = sv(a[0], c);
+  const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
   const t = wantRange(a[1]);
   const ri = num(a[2], c);
@@ -1130,7 +1168,7 @@ def('HLOOKUP', 3, 4, 'lookup_value, table_array, row_index_num, [range_lookup]',
   return v === null ? 0 : v;
 });
 def('MATCH', 2, 3, 'lookup_value, lookup_array, [match_type]', 'Returns the relative position of an item in an array.', (a, c) => {
-  const x = sv(a[0], c);
+  const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
   const t = wantRange(a[1]);
   const mt = a[2] === undefined ? 1 : num(a[2], c);
@@ -1144,7 +1182,7 @@ def('MATCH', 2, 3, 'lookup_value, lookup_array, [match_type]', 'Returns the rela
   return i < 0 ? E.NA : i + 1;
 });
 def('XMATCH', 2, 4, 'lookup_value, lookup_array, [match_mode], [search_mode]', 'Returns the relative position of an item in an array or range.', (a, c) => {
-  const x = sv(a[0], c);
+  const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
   const t = wantRange(a[1]);
   const mm = a[2] === undefined ? 0 : num(a[2], c);
@@ -1180,7 +1218,7 @@ function xFind(x: Value, n: number, get: (i: number) => Value, mm: number, sm: n
   return best;
 }
 def('XLOOKUP', 3, 6, 'lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode]', 'Searches a range or an array and returns an item corresponding to the first match found.', (a, c) => {
-  const x = sv(a[0], c);
+  const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
   const la = wantRange(a[1]);
   const ra = wantRange(a[2]);
@@ -1220,14 +1258,15 @@ def('LOOKUP', 2, 3, 'lookup_value, lookup_vector, [result_vector]', 'Looks up a 
   if (x instanceof FErr) return x;
   const t = wantRange(a[1]);
   const d = dimsOf(t);
-  const vert = d.cols === 1 || d.rows > 1;
+  const vert = d.cols === 1 || (d.rows > 1 && d.rows >= d.cols);
   const n = vert ? usedRows(t) : usedCols(t);
   const get = (k: number) => (vert ? cellAt(t, k, 0) : cellAt(t, 0, k));
   const i = approxIndex(n, get, x, true);
   if (i < 0) return E.NA;
   const rv = a[2] === undefined ? t : wantRange(a[2]);
   const rd = dimsOf(rv);
-  const v = rd.cols === 1 ? cellAt(rv, i, 0) : cellAt(rv, 0, i);
+  // without a result vector the answer comes from the table's last column (or row)
+  const v = a[2] === undefined ? (vert ? cellAt(t, i, d.cols - 1) : cellAt(t, d.rows - 1, i)) : rd.cols === 1 ? cellAt(rv, i, 0) : cellAt(rv, 0, i);
   return v === null ? 0 : v;
 });
 def('INDEX', 2, 3, 'array, row_num, [column_num]', 'Returns a value or the reference to a value from within a table or range.', (a, c) => {

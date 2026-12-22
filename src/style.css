@@ -305,6 +305,102 @@ body.os-mac .tb-ctrl {
   white-space: nowrap;
   padding: 0 14px;
 }
+/* charts float over the grid, clipped to the cell area */
+.chart-layer {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 3;
+}
+.chart-box {
+  position: absolute;
+  pointer-events: auto;
+  border: 1px solid var(--border, #c8c8c8);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  cursor: move;
+  outline: none;
+  touch-action: none;
+}
+.chart-box canvas {
+  display: block;
+}
+.chart-box.sel {
+  border-color: var(--green);
+}
+.ch-h {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: #fff;
+  border: 1px solid var(--green);
+  border-radius: 2px;
+  display: none;
+}
+.chart-box.sel .ch-h {
+  display: block;
+}
+.ch-nw { left: -5px; top: -5px; cursor: nwse-resize; }
+.ch-n { left: calc(50% - 5px); top: -5px; cursor: ns-resize; }
+.ch-ne { right: -5px; top: -5px; cursor: nesw-resize; }
+.ch-e { right: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+.ch-se { right: -5px; bottom: -5px; cursor: nwse-resize; }
+.ch-s { left: calc(50% - 5px); bottom: -5px; cursor: ns-resize; }
+.ch-sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
+.ch-w { left: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+@media (pointer: coarse) {
+  .ch-h { width: 16px; height: 16px; margin: -4px; }
+}
+.chart-dlg .chart-row {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.chart-dlg .chart-row .txt {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* narrow windows: a group folds into one button that opens it in a popup */
+.rb-fold {
+  display: none !important;
+}
+.rb-group.folded .rb-fold {
+  display: flex !important;
+  height: 72px;
+}
+.rb-group.folded > .rb-body,
+.rb-group.folded > .rb-label,
+.rb-group.folded > .rb-launch {
+  display: none;
+}
+.rb-group.open .rb-fold {
+  background: var(--hover, rgba(0, 0, 0, 0.08));
+}
+.rb-fold .lbl {
+  white-space: nowrap;
+}
+.rb-pop {
+  position: fixed;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  background: var(--ribbon);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+  padding: 4px 6px 16px;
+}
+.rb-pop > .rb-body {
+  height: 72px;
+}
+.rb-pop > .rb-launch {
+  right: 4px;
+  bottom: 3px;
+}
 .rb-launch {
   position: absolute;
   right: 2px;
@@ -2108,4 +2204,51 @@ body {
   .bs-main {
     padding: 16px;
   }
+}
+
+/* notes, links and dropdown lists on cells */
+.cell-tip {
+  position: absolute;
+  z-index: 6;
+  max-width: 260px;
+  padding: 6px 9px;
+  background: #fffbe0;
+  color: #222;
+  border: 1px solid #c9bf86;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+  font-size: 12px;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.cell-tip .note {
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: hidden;
+}
+.cell-tip .hint {
+  opacity: 0.7;
+}
+.cell-drop {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: var(--panel, #f3f3f3);
+  color: inherit;
+  border: 1px solid var(--border);
+  cursor: default;
+}
+.pick-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.pick-list .menu-item.on {
+  background: var(--hover, rgba(128, 128, 128, 0.2));
+}
+.note-edit {
+  width: 100%;
+  height: auto;
+  resize: vertical;
 }

@@ -1,8 +1,9 @@
 // Editing operations on a workbook: input, clear, insert/delete, fill, sort, copy/move, find.
 import { MAX_COLS, MAX_ROWS, Rect, cellKey, keyCol, keyRow, normRect } from './addr';
-import { Cell, CFRule, DataValidation, Sheet, StylePatch, Workbook, cleanSheetName } from './model';
-import { parseInput } from './input';
-import { ParseError, RefEditor, RefPart, parseFormula, rewriteRefs, shiftFormula } from './parser';
+import { Cell, CFRule, DataValidation, Sheet, StylePatch, Workbook, cleanSheetName, cloneChart } from './model';
+import { shiftChartRefs } from './chart';
+import { editText, parseInput } from './input';
+import { ParseError, RefEditor, RefPart, parseFormula, rewriteRefs, shiftFormula, transposeFormula } from './parser';
 import { FErr, Value, DAYS, MONTHS, isErr } from './values';
 import { compareValues } from './eval';
 import { formatValue, FILL_MARK } from './numfmt';
@@ -207,11 +208,36 @@ function restructure(wb: Workbook, sheet: Sheet, axis: Axis, at: number, delta: 
   });
   if (sheet.filter) {
     const nr = adjustRect(sheet.filter.rect, axis, at, delta);
-    if (nr) sheet.filter.rect = nr;
+    if (nr) {
+      sheet.filter.rect = nr;
+      if (axis === 'col')
+        sheet.filter.cols = new Map(
+          Array.from(sheet.filter.cols).flatMap(([c, set]) => {
+            const v = mapCoord(c, at, delta);
+            return v === null ? [] : [[v, set] as [number, Set<string>]];
+          }),
+        );
+      else if (sheet.filter.sizes)
+        sheet.filter.sizes = new Map(
+          Array.from(sheet.filter.sizes).flatMap(([r, h]) => {
+            const v = mapCoord(r, at, delta);
+            return v === null ? [] : [[v, h] as [number, number]];
+          }),
+        );
+    }
     else sheet.filter = undefined;
+  }
+  // charts: their data on this sheet, and charts sitting on this sheet's rows/columns
+  for (const s of wb.sheets) for (const ch of s.charts) shiftChartRefs(ch, sheet.id, axis, at, delta);
+  for (const ch of sheet.charts) {
+    const k = axis === 'row' ? 'r' : 'c';
+    if (delta > 0 && ch.at[k] >= at) ch.at[k] += delta;
+    else if (delta < 0 && ch.at[k] >= at) ch.at[k] = Math.max(at, ch.at[k] + delta);
   }
   if (axis === 'row' && delta > 0 && at < sheet.freezeRows) sheet.freezeRows += delta;
   if (axis === 'col' && delta > 0 && at < sheet.freezeCols) sheet.freezeCols += delta;
+  if (axis === 'row' && delta < 0) sheet.freezeRows -= Math.max(0, Math.min(sheet.freezeRows, at - delta) - at);
+  if (axis === 'col' && delta < 0) sheet.freezeCols -= Math.max(0, Math.min(sheet.freezeCols, at - delta) - at);
   // rewrite formulas everywhere
   for (const s of wb.sheets) {
     const edit = structEditor(sheet, s.name, axis, at, delta);
@@ -322,7 +348,7 @@ export function duplicateSheet(wb: Workbook, sheet: Sheet): Sheet {
   return wb.transact('Duplicate sheet', () => {
     const idx = wb.sheets.indexOf(sheet);
     const copy = wb.addSheet(wb.uniqueSheetName(sheet.name), idx + 1);
-    for (const [k, cell] of sheet.cells) copy.cells.set(k, { v: cell.v, f: cell.f, s: cell.s });
+    for (const [k, cell] of sheet.cells) copy.cells.set(k, { v: cell.sp === undefined ? cell.v : null, f: cell.f, s: cell.s });
     copy.cols.def = sheet.cols.def;
     copy.rows.def = sheet.rows.def;
     copy.cols.sizes = new Map(sheet.cols.sizes);
@@ -334,6 +360,17 @@ export function duplicateSheet(wb: Workbook, sheet: Sheet): Sheet {
     copy.hyperlinks = sheet.hyperlinks.map((h) => ({ ...h, rect: { ...h.rect } }));
     copy.comments = sheet.comments.map((n) => ({ ...n }));
     copy.validations = sheet.validations.map((v) => ({ ...v, rects: v.rects.map((x) => ({ ...x })) }));
+    copy.charts = sheet.charts.map((ch) => {
+      const c2 = cloneChart(ch);
+      c2.id = wb.nextChartId++;
+      const own = (r: { sheet: number }) => r.sheet === sheet.id && (r.sheet = copy.id);
+      for (const s of c2.series) {
+        own(s.val);
+        if (s.cat) own(s.cat);
+        if (s.name && typeof s.name === 'object') own(s.name);
+      }
+      return c2;
+    });
     for (const def of Array.from(wb.names.values())) if (def.scope === sheet.id) wb.setName(def.name, def.refers, copy.id);
     copy.freezeRows = sheet.freezeRows;
     copy.freezeCols = sheet.freezeCols;
@@ -351,6 +388,7 @@ export interface ClipCell {
   v: Value;
   f?: string;
   style: number; // style index in the *source workbook*
+  shown?: Value; // value on screen, also for cells filled by an array formula
 }
 export interface ClipData {
   rows: number;
@@ -373,6 +411,26 @@ export function tsvEscape(s: string): string {
   return /[\t\n\r"]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
+/** Remove the saved results of an array formula at the top left of rect; calculating fills them in again. */
+export function dropArrayValues(sheet: Sheet, rect: Rect): void {
+  const doomed: [number, number, Cell][] = [];
+  eachCell(sheet, rect, (r, c, cell) => {
+    if ((r !== rect.r1 || c !== rect.c1) && cell.f === undefined) doomed.push([r, c, cell]);
+  });
+  for (const [r, c, cell] of doomed) {
+    if (cell.s) sheet.cells.set(cellKey(r, c), { v: null, s: cell.s });
+    else sheet.cells.delete(cellKey(r, c));
+  }
+}
+
+/** Is this cell filled by an array formula inside rect? Copying that formula brings the value along. */
+function spillsInside(cell: Cell, rect: Rect): boolean {
+  if (cell.sp === undefined) return false;
+  const r = keyRow(cell.sp);
+  const c = keyCol(cell.sp);
+  return r >= rect.r1 && r <= rect.r2 && c >= rect.c1 && c <= rect.c2;
+}
+
 export function copyRange(wb: Workbook, sheet: Sheet, rect: Rect, cut = false): ClipData {
   const rows = rect.r2 - rect.r1 + 1;
   const cols = rect.c2 - rect.c1 + 1;
@@ -383,7 +441,7 @@ export function copyRange(wb: Workbook, sheet: Sheet, rect: Rect, cut = false): 
     const parts: string[] = [];
     for (let c = 0; c < cols; c++) {
       const cell = sheet.get(rect.r1 + r, rect.c1 + c);
-      row.push(cell ? { v: cell.v, f: cell.f, style: cell.s ?? 0 } : null);
+      row.push(cell ? { v: spillsInside(cell, rect) ? null : cell.v, f: cell.f, style: cell.s ?? 0, shown: cell.v } : null);
       parts.push(tsvEscape(displayText(wb, cell)));
     }
     cells.push(row);
@@ -482,15 +540,15 @@ export function pasteClip(wb: Workbook, dst: Sheet, r: number, c: number, clip: 
       if (srcWb !== wb && style) style = wb.styleIndex(srcWb.styleOf(style));
       let cell: Cell;
       if (mode === 'formats') {
-        cell = { v: old?.v ?? null, f: old?.f, s: style || undefined, ast: old?.ast };
+        cell = { v: null, ...old, s: style || undefined };
         if (cell.v === null && cell.f === undefined && !cell.s) {
           wb.setCell(dst, tr, tc, undefined);
           continue;
         }
       } else if (mode === 'values') {
-        cell = { v: cc.v, s: old?.s };
+        cell = { v: cc.shown === undefined ? cc.v : cc.shown, s: old?.s };
       } else {
-        const f = cc.f !== undefined ? (transpose ? cc.f : shiftFormula(cc.f, dr, dc)) : undefined;
+        const f = cc.f !== undefined ? (transpose ? transposeFormula(cc.f, { r: clip.origin.r + j, c: clip.origin.c + i }, { r: tr, c: tc }) : shiftFormula(cc.f, dr, dc)) : undefined;
         cell = { v: cc.v, s: mode === 'formulas' ? old?.s : style || undefined };
         if (f !== undefined) cell.f = f;
       }
@@ -531,7 +589,9 @@ export function moveRange(wb: Workbook, srcSheet: Sheet, src: Rect, dstSheet: Sh
   return wb.transact('Move cells', () => {
     const cross = srcSheet !== dstSheet;
     const grabbed: [number, number, Cell][] = [];
-    eachCell(srcSheet, src, (rr, cc, cell) => grabbed.push([rr, cc, cell]));
+    eachCell(srcSheet, src, (rr, cc, cell) => {
+      grabbed.push([rr, cc, spillsInside(cell, src) ? { v: null, s: cell.s } : cell]);
+    });
     // clear source and destination
     const clearDst: [number, number][] = [];
     eachCell(dstSheet, dst, (rr, cc) => clearDst.push([rr, cc]));
@@ -581,7 +641,7 @@ function intersectRect(a: Rect, b: Rect): Rect | null {
 }
 
 /** The parts of a that lie outside b, as up to four rectangles. */
-function subtractRect(a: Rect, b: Rect): Rect[] {
+export function subtractRect(a: Rect, b: Rect): Rect[] {
   const i = intersectRect(a, b);
   if (!i) return [a];
   const out: Rect[] = [];
@@ -613,7 +673,7 @@ function qualifyText(f: string | undefined, sheetName: string): string | undefin
 }
 
 // These rules compare a cell with the rest of their range, so splitting one would change its result.
-const RANGE_RULES = new Set<CFRule['type']>(['dup', 'unique', 'top', 'bottom', 'above', 'below', 'scale', 'bar']);
+const RANGE_RULES = new Set<CFRule['type']>(['dup', 'unique', 'top', 'bottom', 'above', 'below', 'scale', 'bar', 'icons']);
 
 /**
  * Move notes, links, validation and conditional formats from src by (dr, dc).
@@ -691,7 +751,7 @@ export function moveExtras(wb: Workbook, srcSheet: Sheet, src: Rect, dstSheet: S
 }
 
 /** Sort moved whole rows of cells: take the notes, links and validation of those cells along. */
-function sortExtras(sheet: Sheet, body: Rect, rowTo: Map<number, number>): void {
+export function sortExtras(sheet: Sheet, body: Rect, rowTo: Map<number, number>): void {
   const inside = (r: number, c: number) => r >= body.r1 && r <= body.r2 && c >= body.c1 && c <= body.c2;
   sheet.comments = sheet.comments.map((n) => (inside(n.r, n.c) ? { ...n, r: rowTo.get(n.r) ?? n.r } : n));
   /** Rectangles after the sort; null when the sort cannot change them. */
@@ -738,13 +798,12 @@ interface ListMatch {
   idx: number;
   caps: 'upper' | 'lower' | 'title';
 }
-function matchList(s: string): ListMatch | null {
-  const lists = [DAYS, DAY_ABBR, MONTHS, MONTH_ABBR];
+function matchList(s: string, only?: string[]): ListMatch | null {
+  const lists = only ? [only] : [DAYS, DAY_ABBR, MONTHS, MONTH_ABBR];
   for (const list of lists) {
     const i = list.findIndex((x) => x.toLowerCase() === s.toLowerCase());
     if (i >= 0) {
       const caps = s === s.toUpperCase() && s.length > 1 ? 'upper' : s === s.toLowerCase() ? 'lower' : 'title';
-      // "May" appears in both months lists: prefer the abbreviated list only for 3-letter inputs
       return { list, idx: i, caps };
     }
   }
@@ -780,7 +839,7 @@ function trendStep(nums: number[]): number {
  * `src` is in the direction of travel (reversed for up/left fills).
  * Returns the generator for destination index i (0-based).
  */
-export function seriesGenerator(src: (Cell | undefined)[], isDate: boolean[]): ((i: number) => { v: Value; copyOf: number }) | null {
+export function seriesGenerator(src: (Cell | undefined)[], isDate: boolean[], dir = 1): ((i: number) => { v: Value; copyOf: number }) | null {
   const k = src.length;
   const allNum = src.every((c) => c && c.f === undefined && typeof c.v === 'number');
   if (allNum) {
@@ -793,15 +852,18 @@ export function seriesGenerator(src: (Cell | undefined)[], isDate: boolean[]): (
       const exact = nums.every((x, i) => Math.abs(x - (nums[0] + step * i)) < 1e-9 * Math.max(1, Math.abs(x)));
       return (i) => ({ v: exact ? nums[k - 1] + step * (i + 1) : mean + step * (k + i - mx), copyOf: i % k });
     }
-    // single number: copy (Excel behaviour)
-    return (i) => ({ v: nums[0], copyOf: i % k });
+    // a single date counts up by a day, a single number is copied (Excel behaviour)
+    return (i) => ({ v: isDate[0] ? Math.max(0, nums[0] + dir * (i + 1)) : nums[0], copyOf: i % k });
   }
   if (k === 1 || src.every((c) => c && c.f === undefined && typeof c.v === 'string')) {
     const first = src[0];
     if (first && first.f === undefined && typeof first.v === 'string') {
       const strs = src.map((c) => c!.v as string);
       // month / weekday names
-      const lm = strs.map(matchList);
+      let lm = strs.map((s) => matchList(s));
+      // "May" is both a full and a short name: go with what the other cells use
+      const short = lm.find((m) => m?.list === MONTH_ABBR);
+      if (short) lm = strs.map((s) => matchList(s, MONTH_ABBR));
       if (lm.every((m) => m && m.list === lm[0]!.list)) {
         const L = lm[0]!.list;
         const idxs = lm.map((m) => m!.idx);
@@ -823,7 +885,6 @@ export function seriesGenerator(src: (Cell | undefined)[], isDate: boolean[]): (
       }
     }
   }
-  void isDate;
   return null;
 }
 
@@ -853,7 +914,7 @@ export function fillRange(wb: Workbook, sheet: Sheet, src: Rect, dir: 'down' | '
       const p = pos(i);
       return sheet.get(p.r, p.c);
     });
-    const gen = mode === 'series' ? seriesGenerator(cells, cells.map(() => false)) : null;
+    const gen = mode === 'series' ? seriesGenerator(cells, cells.map((x) => /[dy]/i.test((wb.styleOf(x?.s).fmt ?? '').replace(/\[[^\]]*\]|"[^"]*"/g, '')) && !/[hs]/i.test(wb.styleOf(x?.s).fmt ?? '')), forward ? 1 : -1) : null;
     for (let t = 0; t < total; t++) {
       const srcIdx = t % k;
       const sp = pos(order[srcIdx]);
@@ -956,23 +1017,28 @@ export function applyFilter(wb: Workbook, sheet: Sheet): void {
         }
       }
       const hidden = sheet.rows.sizes.get(r) === 0;
-      if (!ok && !hidden) sheet.rows.set(r, 0);
-      else if (ok && hidden) sheet.rows.set(r, sheet.rows.def);
+      if (!ok && !hidden) {
+        const h = sheet.rows.sizes.get(r);
+        if (h !== undefined) (f.sizes ??= new Map()).set(r, h);
+        sheet.rows.set(r, 0);
+      } else if (ok && hidden) sheet.rows.set(r, f.sizes?.get(r) ?? sheet.rows.def);
     }
   }, true);
 }
 
 export function clearFilter(wb: Workbook, sheet: Sheet): void {
   if (!sheet.filter) return;
-  sheet.filter.cols.clear();
-  applyFilter(wb, sheet);
+  wb.transact('Clear filter', () => {
+    sheet.filter!.cols.clear();
+    applyFilter(wb, sheet);
+  }, true);
 }
 
 export function removeFilter(wb: Workbook, sheet: Sheet): void {
   if (!sheet.filter) return;
   wb.transact('Remove filter', () => {
     const f = sheet.filter!;
-    for (let r = f.rect.r1 + 1; r <= f.rect.r2; r++) if (sheet.rows.sizes.get(r) === 0) sheet.rows.set(r, sheet.rows.def);
+    for (let r = f.rect.r1 + 1; r <= f.rect.r2; r++) if (sheet.rows.sizes.get(r) === 0) sheet.rows.set(r, f.sizes?.get(r) ?? sheet.rows.def);
     sheet.filter = undefined;
   }, true);
 }
@@ -1024,15 +1090,22 @@ export interface FoundCell {
 
 export function cellMatches(wb: Workbook, cell: Cell, o: FindOpts): boolean {
   const text = o.inFormulas ? (cell.f !== undefined ? '=' + cell.f : displayText(wb, cell)) : displayText(wb, cell);
-  const a = o.matchCase ? text : text.toLowerCase();
-  const b = o.matchCase ? o.what : o.what.toLowerCase();
-  if (o.wholeCell) return a === b;
-  // wildcards
-  if (/[*?]/.test(b)) {
-    const re = new RegExp((o.wholeCell ? '^' : '') + b.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + (o.wholeCell ? '$' : ''), o.matchCase ? '' : 'i');
-    return re.test(text);
+  return findRe(o, '').test(text);
+}
+
+/** The search text as a pattern: * and ? are wildcards, ~ makes the next one literal. */
+function findRe(o: FindOpts, flags: string): RegExp {
+  let p = '';
+  for (let i = 0; i < o.what.length; i++) {
+    let ch = o.what[i];
+    if (ch === '~' && /[*?~]/.test(o.what[i + 1] ?? '')) ch = o.what[++i];
+    else if (ch === '*' || ch === '?') {
+      p += ch === '*' ? '[^]*' : '[^]';
+      continue;
+    }
+    p += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
-  return a.includes(b);
+  return new RegExp(o.wholeCell ? `^(?:${p})$` : p, flags + (o.matchCase ? '' : 'i'));
 }
 
 export function findAll(wb: Workbook, active: Sheet, o: FindOpts): FoundCell[] {
@@ -1053,12 +1126,15 @@ export function findAll(wb: Workbook, active: Sheet, o: FindOpts): FoundCell[] {
 export function replaceInCell(wb: Workbook, sheet: Sheet, r: number, c: number, o: FindOpts, repl: string): boolean {
   const cell = sheet.get(r, c);
   if (!cell) return false;
-  const flags = o.matchCase ? 'g' : 'gi';
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  let text = cell.f !== undefined ? '=' + cell.f : displayText(wb, cell);
-  const re = new RegExp(o.wholeCell ? '^' + esc(o.what) + '$' : esc(o.what), flags);
-  if (!re.test(text)) return false;
-  text = text.replace(new RegExp(re.source, flags), () => repl);
+  if (!o.what || cell.sp !== undefined) return false;
+  // work on what the formula bar shows, so hidden decimals and times survive
+  const before = editText(cell, wb.styleOf(cell.s));
+  let hit = false;
+  const text = before.replace(findRe(o, 'g'), (m) => {
+    if (m) hit = true;
+    return m ? repl : m;
+  });
+  if (!hit) return false;
   try {
     applyInput(wb, sheet, r, c, text);
   } catch {

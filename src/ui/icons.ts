@@ -11,6 +11,13 @@ const bIcon = (guide: string[], bold: string[], heavy: string[] = []) =>
   heavy.map((k) => P(BX[k as keyof typeof BX], 'bh')).join('');
 
 const defs: Record<string, string> = {
+  chColumn: P('M3 21h18') + R(5, 11, 3, 10, 'a') + R(10.5, 6, 3, 15) + R(16, 14, 3, 7, 'a'),
+  chBar: P('M3 3v18') + R(3, 5, 10, 3, 'a') + R(3, 10.5, 16, 3) + R(3, 16, 7, 3, 'a'),
+  chLine: P('M3 21h18M3 3v18') + P('M5 17l5-6 4 3 6-8', 'a'),
+  chArea: P('M3 21h18') + P('M3 20l5-8 5 4 8-9v13z', 'a'),
+  chPie: P('M12 3a9 9 0 1 0 9 9h-9z') + P('M14 1.5a8.5 8.5 0 0 1 8.5 8.5H14z', 'a'),
+  chDoughnut: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/>' + P('M12 3.5a8.5 8.5 0 0 1 8.5 8.5H16a4 4 0 0 0-4-4z', 'a'),
+  chScatter: P('M3 3v18h18') + '<circle cx="8" cy="15" r="1.3"/><circle cx="12" cy="10" r="1.3" class="a"/><circle cx="16" cy="13" r="1.3"/><circle cx="18" cy="6" r="1.3" class="a"/>',
   bdBottom: bIcon([], ['b']),
   bdTop: bIcon([], ['t']),
   bdLeft: bIcon([], ['l']),
@@ -24,6 +31,12 @@ const defs: Record<string, string> = {
   bdThickBottom: bIcon([], [], ['b']),
   bdTopBottom: bIcon([], ['t', 'b']),
   bdTopThickBottom: bIcon([], ['t'], ['b']),
+  link: P('M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.700-5.700l-1 1M14 10a4 4 0 00-5.700 0l-3 3a4 4 0 005.700 5.700l1-1', 'a'),
+  note: P('M4 4h16v12h-9l-4 4v-4H4z') + P('M8 8h8M8 12h5', 'dim'),
+  validation: R(3, 5, 18, 6, '', 1) + P('M15 7.500l1.500 1.500 1.500-1.500') + P('M8 17l3 3 6-6', 'a'),
+  dupes: R(4, 3, 7, 18, '', 1) + P('M4 9h7M4 15h7') + P('M15 9l6 6M21 9l-6 6', 'r'),
+  split: R(3, 5, 6, 14, '', 1) + R(15, 5, 6, 14, '', 1) + P('M10.500 12h3M12.500 10l2 2-2 2', 'a'),
+  goal: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.200" class="a"/>',
   save: P('M5 3h12l3 3v15H5z') + P('M8 3v5h8V3') + R(8, 14, 8, 6),
   undo: P('M9 8H15a5 5 0 010 10H8') + P('M9 4L5 8l4 4'),
   redo: P('M15 8H9a5 5 0 000 10h7') + P('M15 4l4 4-4 4'),

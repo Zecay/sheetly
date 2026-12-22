@@ -1,5 +1,5 @@
-// Export-only formats: .tsv, .html, .ods (OpenDocument) and .xls (Excel 97-2003, BIFF8).
-// Sheetly does not open these; they are written from the workbook as it is now.
+// Writers for .tsv, .html, .ods (OpenDocument) and .xls (Excel 97-2003, BIFF8). Readers are in import.ts.
+// Files are written from the workbook as it is now.
 import { strToU8, zipSync } from 'fflate';
 import { MAX_COLS, Rect, colName, keyCol, keyRow } from './addr';
 import { writeCSV } from './csv';
@@ -340,7 +340,9 @@ function odsSheetName(name: string): string {
 export function toOpenFormula(f: string): string | null {
   const toks = tokenize(f, true);
   let out = '';
+  let braces = false;
   for (const t of toks) {
+    if (t.kind === 'op' && (t.text === '@' || t.text === '#')) return null; // no such thing in OpenFormula
     switch (t.kind) {
       case 'bad':
         return null;
@@ -358,7 +360,12 @@ export function toOpenFormula(f: string): string | null {
         out += t.text.toUpperCase() + '()';
         break;
       case 'comma':
-        out += ';';
+        out += braces && f[t.start] === ';' ? '|' : ';';
+        break;
+      case 'lbrace':
+      case 'rbrace':
+        braces = t.kind === 'lbrace';
+        out += t.text;
         break;
       default:
         out += t.text;
@@ -535,7 +542,7 @@ export function writeOds(wb: Workbook): Uint8Array {
           x += '<table:covered-table-cell/>';
           continue;
         }
-        x += odsCell(wb, cell!, starts.get(r + ',' + cc), cellStyle, dataStyle);
+        x += odsCell(wb, sheet, r, cc, cell!, starts.get(r + ',' + cc), cellStyle, dataStyle);
       }
       if (!cols.length) x += '<table:table-cell/>';
       t += x + '</table:table-row>';
@@ -587,6 +594,9 @@ function odsText(s: string): string {
 
 function odsCell(
   wb: Workbook,
+  sheet: Sheet,
+  r: number,
+  c: number,
   cell: Cell,
   merge: Rect | undefined,
   cellStyle: (si: number | undefined) => string,
@@ -599,6 +609,8 @@ function odsCell(
   if (cell.f !== undefined) {
     const of = toOpenFormula(cell.f);
     if (of) a += ` table:formula="${esc(of)}"`;
+    const sp = of && wb.spillSize(sheet, r, c);
+    if (sp) a += ` table:number-matrix-columns-spanned="${sp.cols}" table:number-matrix-rows-spanned="${sp.rows}"`;
   }
   const v = cell.v;
   const shown = displayText(wb, cell);

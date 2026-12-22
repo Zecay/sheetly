@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "sheetly-web",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["vite", "--mode", "web", "--port", "1420", "--strictPort"],
+      "port": 1420
+    }
+  ]
+}

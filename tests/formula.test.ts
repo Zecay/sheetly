@@ -305,7 +305,7 @@ describe('references and recalculation', () => {
     expect(err(ev('Nope!A1'))).toBe('#REF!');
   });
   it('named ranges', () => {
-    const wb = mk({ A1: '5', A2: '6', B1: '=Total*2', B2: '=Rate' });
+    const wb = mk({ A1: '5', A2: '6', B1: '=@Total*2', B2: '=Rate' });
     wb.setName('Total', 'Sheet1!$A$1:$A$2');
     wb.setName('Rate', '0.5');
     wb.rebuildDeps();

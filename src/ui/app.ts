@@ -1,17 +1,19 @@
 // Application controller: document state, commands, formula bar, sheet tabs, status bar, files.
 import { MAX_COLS, MAX_ROWS, Rect, a1, keyCol, keyRow, normRect, parseRect, rectText, colName } from '../core/addr';
-import { CFEngine } from '../core/cf';
+import { CFEngine, defaultThresholds, iconCount } from '../core/cf';
 import { readCSV, writeCSV } from '../core/csv';
 import { FUNCS } from '../core/eval';
 import { editText } from '../core/input';
-import { Border, Cell, CFRule, Sheet, StylePatch, Workbook, isValidDefinedName } from '../core/model';
+import { Border, Cell, CFRule, ChartType, Sheet, StylePatch, Workbook, isValidDefinedName } from '../core/model';
 import { changeDecimals, FMT_ACCOUNTING, FMT_CURRENCY, FMT_PERCENT } from '../core/numfmt';
 import {
+  parseTSV,
   ClipData, FormulaError, PasteMode, SortKey, applyFilter, applyInput, applyStyle, clearFilter, clearRange, copyRange, currentRegion, deleteCols, deleteRows,
   deleteSheet, displayText, duplicateSheet, eachCell, fillRange, hasSheetExtras, insertCols, insertRows, moveExtras, moveRange, moveSheet, pasteClip, pasteText, removeFilter, renameSheet, sortRange,
 } from '../core/ops';
 import { fromJSON, toJSON } from '../core/serialize';
 import { readXlsx, writeXlsx } from '../core/xlsx';
+import { readHTML, readOds, readTSV, readXls } from '../core/import';
 import { EXPORT_FORMATS, ExportKind, XLS_MAX_COLS, XLS_MAX_ROWS, writeHTML, writeOds, writeTSV, writeXls } from '../core/export';
 import { FErr, todaySerial, nowSerial } from '../core/values';
 import { Grid, GridHost } from './grid';
@@ -23,11 +25,26 @@ import { h, messageBox, openDialog, promptBox, showMenu, showMenuBelow, showColo
 import * as fs from './fsapi';
 import { isMac } from './platform';
 import { Ribbon } from './ribbon';
+import { ChartLayer } from './charts';
 import * as dlg from './dialogs';
+import * as tools from './celltools';
+import { brokenRule, linkAt, linkRecordAt } from '../core/tools';
 import { Backstage } from './backstage';
 import { printSheet } from './print';
 
-export type DocKind = 'xlsx' | 'csv' | 'sheetly';
+export type DocKind = 'xlsx' | 'csv' | 'sheetly' | ExportKind;
+
+/** Every format Sheetly opens and saves, in the order the Save As dialog lists them. */
+export const FILE_TYPES: { kind: DocKind; name: string }[] = [
+  { kind: 'xlsx', name: 'Excel Workbook' },
+  { kind: 'csv', name: 'CSV (Comma delimited)' },
+  { kind: 'sheetly', name: 'Sheetly Workbook' },
+  { kind: 'ods', name: 'OpenDocument Spreadsheet' },
+  { kind: 'xls', name: 'Excel 97-2003 Workbook' },
+  { kind: 'tsv', name: 'Text (Tab delimited)' },
+  { kind: 'html', name: 'Web Page' },
+];
+const isKind = (e: string): e is DocKind => FILE_TYPES.some((t) => t.kind === e);
 
 export interface CellStyleDef {
   name: string;
@@ -76,6 +93,8 @@ export class App implements GridHost {
   painter: { style: number; sticky: boolean } | null = null;
   grid!: Grid;
   ribbon!: Ribbon;
+  charts!: ChartLayer;
+  cellExtras!: tools.CellExtras;
   backstage!: Backstage;
   studio!: Studio;
   wallpaper!: Wallpaper;
@@ -119,6 +138,8 @@ export class App implements GridHost {
     this.grid.setTheme(gridTheme(this.look));
     this.wallpaper.apply(this.look, loadImage());
     this.grid.editor.attachBar(this.el.fbTa, this.el.fbMirror);
+    this.charts = new ChartLayer(this);
+    this.cellExtras = new tools.CellExtras(this);
     this.ribbon = new Ribbon(this);
     this.backstage = new Backstage(this);
     this.studio = new Studio(this);
@@ -150,10 +171,26 @@ export class App implements GridHost {
   selectionChanged(): void {
     this.scheduleRefresh();
   }
+  afterRender(): void {
+    this.charts?.sync();
+    this.cellExtras?.sync();
+  }
+  hoverCell(at: { r: number; c: number } | null): void {
+    this.cellExtras?.hover(at);
+  }
+  followLink(r: number, c: number): boolean {
+    return this.cellExtras.openLink(r, c);
+  }
   viewChanged(): void {
     this.updateZoomUI();
   }
   commitCell(r: number, c: number, text: string): string | null {
+    const rule = text === this.editorText(r, c) ? null : brokenRule(this.wb, this.sheet, r, c, text);
+    if (rule && (rule.attrs.showErrorMessage === '1' || rule.attrs.showErrorMessage === 'true')) {
+      const msg = rule.attrs.error || "This value doesn't match the data validation restrictions defined for this cell.";
+      if (!rule.attrs.errorStyle || rule.attrs.errorStyle === 'stop') return (rule.attrs.errorTitle ? rule.attrs.errorTitle + '\n\n' : '') + msg;
+      toast(msg); // warnings and information let the value in
+    }
     try {
       this.wb.transact('Typing', () => applyInput(this.wb, this.sheet, r, c, text));
     } catch (e) {
@@ -193,6 +230,12 @@ export class App implements GridHost {
           { label: 'Custom Sort…', cmd: () => this.run('sortDialog') },
         ] },
         { label: 'Filter', icon: 'filter', cmd: () => this.run('filter') },
+        { sep: true },
+        { label: this.sheet.comments.some((n) => n.r === this.activeCell.r && n.c === this.activeCell.c) ? 'Edit Note…' : 'New Note…', icon: 'note', shortcut: 'Shift+F2', cmd: () => this.run('note') },
+        ...(this.sheet.comments.some((n) => n.r === this.activeCell.r && n.c === this.activeCell.c) ? [{ label: 'Delete Note', cmd: () => this.run('noteDelete') }] : []),
+        ...(linkAt(this.wb, this.sheet, this.activeCell.r, this.activeCell.c) ? [{ label: 'Open Link', cmd: () => this.run('linkOpen') }] : []),
+        { label: linkRecordAt(this.sheet, this.activeCell.r, this.activeCell.c) ? 'Edit Link…' : 'Link…', icon: 'link', shortcut: 'Ctrl+K', cmd: () => this.run('link') },
+        ...(linkRecordAt(this.sheet, this.activeCell.r, this.activeCell.c) ? [{ label: 'Remove Link', cmd: () => this.run('linkRemove') }] : []),
         { sep: true },
         { label: 'Format Cells…', icon: 'formatCells', shortcut: 'Ctrl+1', cmd: () => this.run('formatCells') },
       ]);
@@ -305,10 +348,13 @@ export class App implements GridHost {
     const cell = this.sheet.get(r, c);
     return editText(cell, this.wb.styleOf(cell?.s));
   }
-  message(text: string): void {
-    this.statusMsg = text;
-    this.el.msg.textContent = text;
-    if (text.startsWith("There's a problem")) void messageBox('Sheetly', text);
+  message(text: string, alert = false): void {
+    if (!alert) {
+      this.statusMsg = text;
+      this.el.msg.textContent = text;
+      return;
+    }
+    void messageBox('Sheetly', text);
   }
   clearSelection(): void {
     this.run('clear', 'contents');
@@ -458,6 +504,7 @@ export class App implements GridHost {
     const alt = e.altKey;
     const k = e.key;
     const lk = k.length === 1 ? k.toLowerCase() : k;
+    if (k === 'F2' && shift) return this.do('note');
     if (k === 'F2' || k === 'Delete' || k === 'Backspace' || k === 'Enter' || k === 'Tab') return false;
     if (k === 'Escape') {
       if (this.clip) {
@@ -476,11 +523,13 @@ export class App implements GridHost {
     if (k === 'F9') return this.do('calcNow');
     if (k === 'F11' && shift) return this.do('addSheet');
     if (alt && k === '=') return this.do('autosum', 'SUM');
+    if (alt && k === 'ArrowDown') return this.cellExtras.openList();
     if (alt) return false;
     if (!ctrl) return false;
     if (k === 'PageDown' || k === 'PageUp') {
-      const i = this.wb.sheets.indexOf(this.sheet) + (k === 'PageDown' ? 1 : -1);
-      if (i >= 0 && i < this.wb.sheets.length) this.setActiveSheet(this.wb.sheets[i]);
+      const shown = this.wb.sheets.filter((s) => !s.hidden);
+      const next = shown[shown.indexOf(this.sheet) + (k === 'PageDown' ? 1 : -1)];
+      if (next) this.setActiveSheet(next);
       return true;
     }
     switch (lk) {
@@ -492,6 +541,7 @@ export class App implements GridHost {
       case 'u': return this.do('underline');
       case '5': return this.do('strike');
       case '1': return this.do('formatCells');
+      case 'k': return this.do('link');
       case 'f': return this.do('find');
       case 'h': return this.do('replace');
       case 's': return this.do(shift ? 'saveAs' : 'save');
@@ -809,15 +859,16 @@ export class App implements GridHost {
   // ------------------------------------------------------------------ sheets
   private tabsStamp = '';
   renderTabsIfChanged(): void {
-    const stamp = this.wb.sheets.map((s) => s.id + ':' + s.name + ':' + (s.tabColor ?? '')).join('|') + '#' + this.wb.sheets.indexOf(this.sheet);
+    const stamp = this.wb.sheets.map((s) => s.id + ':' + s.name + ':' + (s.tabColor ?? '') + (s.hidden ? 'h' : '')).join('|') + '#' + this.wb.sheets.indexOf(this.sheet);
     if (stamp !== this.tabsStamp) this.renderTabs();
   }
   renderTabs(): void {
     const box = this.el.sheetTabs;
     box.innerHTML = '';
-    this.tabsStamp = this.wb.sheets.map((s) => s.id + ':' + s.name + ':' + (s.tabColor ?? '')).join('|') + '#' + this.wb.sheets.indexOf(this.sheet);
+    this.tabsStamp = this.wb.sheets.map((s) => s.id + ':' + s.name + ':' + (s.tabColor ?? '') + (s.hidden ? 'h' : '')).join('|') + '#' + this.wb.sheets.indexOf(this.sheet);
     this.wb.sheets.forEach((s, i) => {
-      const tab = h('div', { class: 'stab' + (s === this.sheet ? ' active' : ''), draggable: 'true', title: s.name }, h('span', {}, s.name), s.tabColor ? h('span', { class: 'tabcolor', style: { background: s.tabColor } }) : null);
+      if (s.hidden) return;
+      const tab = h('div', { 'data-id': String(s.id), class: 'stab' + (s === this.sheet ? ' active' : ''), draggable: 'true', title: s.name }, h('span', {}, s.name), s.tabColor ? h('span', { class: 'tabcolor', style: { background: s.tabColor } }) : null);
       tab.addEventListener('mousedown', (e) => {
         if (e.button === 0 && s !== this.sheet) this.setActiveSheet(s);
       });
@@ -849,13 +900,16 @@ export class App implements GridHost {
     active?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
+  private tabOf(s: Sheet): HTMLElement {
+    return this.el.sheetTabs.querySelector(`[data-id="${s.id}"]`) as HTMLElement;
+  }
+
   private tabMenu(x: number, y: number, s: Sheet): void {
     showMenu(x, y, [
       { label: 'Insert…', icon: 'sheetAdd', cmd: () => this.run('addSheet') },
       { label: 'Delete', icon: 'deleteCells', cmd: () => this.run('deleteSheet') },
       { label: 'Rename', cmd: () => {
-        const el = Array.from(this.el.sheetTabs.children)[this.wb.sheets.indexOf(s)] as HTMLElement;
-        this.beginRenameTab(s, el);
+        this.beginRenameTab(s, this.tabOf(s));
       } },
       { label: 'Move or Copy…', submenu: [
         { label: 'Create a Copy', cmd: () => this.run('dupSheet') },
@@ -864,6 +918,9 @@ export class App implements GridHost {
       ] },
       { sep: true },
       { label: 'Tab Color', cmd: () => this.run('tabColor') },
+      { sep: true },
+      { label: 'Hide', disabled: this.wb.sheets.filter((x) => !x.hidden).length < 2, cmd: () => this.run('hideSheet') },
+      { label: 'Unhide', disabled: !this.wb.sheets.some((x) => x.hidden), submenu: this.wb.sheets.some((x) => x.hidden) ? this.wb.sheets.filter((x) => x.hidden).map((x) => ({ label: x.name, cmd: () => this.run('unhideSheet', x) })) : undefined },
     ]);
   }
 
@@ -950,11 +1007,11 @@ export class App implements GridHost {
   private clipHtml(d: ClipData): string {
     const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let html = '<table>';
-    const lines = d.tsv.split('\r\n');
+    const lines = parseTSV(d.tsv);
     for (let r = 0; r < d.rows; r++) {
       html += '<tr>';
-      const cells = lines[r].split('\t');
-      for (let c = 0; c < d.cols; c++) html += `<td>${esc(cells[c] ?? '')}</td>`;
+      const cells = lines[r] ?? [];
+      for (let c = 0; c < d.cols; c++) html += `<td>${esc(cells[c] ?? '').replace(/\n/g, '<br>')}</td>`;
       html += '</tr>';
     }
     return html + '</table>';
@@ -1200,6 +1257,12 @@ export class App implements GridHost {
         wb.transact('Color scale', () => sheet.cf.push({ id: wb.nextRuleId++, rect: { ...rect }, type: 'scale', colors }), true);
         return;
       }
+      case 'insertChart': return this.charts.insert(arg as ChartType);
+      case 'cfIcons': {
+        const set = arg as string;
+        wb.transact('Icon set', () => sheet.cf.push({ id: wb.nextRuleId++, rect: { ...rect }, type: 'icons', iconSet: set, thresholds: defaultThresholds(iconCount(set)) }), true);
+        return;
+      }
       case 'cfBar': {
         wb.transact('Data bars', () => sheet.cf.push({ id: wb.nextRuleId++, rect: { ...rect }, type: 'bar', barColor: arg as string }), true);
         return;
@@ -1247,21 +1310,36 @@ export class App implements GridHost {
         return;
       }
       case 'deleteSheet': {
-        if (wb.sheets.length <= 1) return void messageBox('Sheetly', "A workbook must contain at least one visible worksheet.");
+        if (wb.sheets.filter((s) => !s.hidden).length <= 1) return void messageBox('Sheetly', "A workbook must contain at least one visible worksheet.");
         const idx = wb.sheets.indexOf(sheet);
         if (sheet.usedRect()) {
           const r = await messageBox('Sheetly', `Delete "${sheet.name}"? The data on this sheet will be removed (you can undo this).`, ['Delete', 'Cancel']);
           if (r !== 'Delete') return;
         }
         deleteSheet(wb, sheet);
-        grid.setSheet(wb.sheets[Math.min(idx, wb.sheets.length - 1)]);
+        grid.setSheet(this.shownSheet(idx));
         this.renderTabs();
         this.refreshAll();
         return;
       }
       case 'renameSheet': {
-        const el = Array.from(this.el.sheetTabs.children)[wb.sheets.indexOf(sheet)] as HTMLElement;
-        this.beginRenameTab(sheet, el);
+        this.beginRenameTab(sheet, this.tabOf(sheet));
+        return;
+      }
+      case 'hideSheet': {
+        if (wb.sheets.filter((s) => !s.hidden).length < 2) return void messageBox('Sheetly', 'A workbook must contain at least one visible worksheet.');
+        const idx = wb.sheets.indexOf(sheet);
+        wb.transact('Hide sheet', () => (sheet.hidden = true), true);
+        grid.setSheet(this.shownSheet(idx));
+        this.renderTabs();
+        this.refreshAll();
+        return;
+      }
+      case 'unhideSheet': {
+        const s = arg as Sheet;
+        wb.transact('Unhide sheet', () => (s.hidden = false), true);
+        this.setActiveSheet(s);
+        this.renderTabs();
         return;
       }
       case 'dupSheet': {
@@ -1271,7 +1349,8 @@ export class App implements GridHost {
       }
       case 'moveSheet': {
         const i = wb.sheets.indexOf(sheet);
-        const j = i + (arg as number);
+        let j = i + (arg as number);
+        while (wb.sheets[j]?.hidden) j += arg as number; // jump over hidden sheets
         if (j >= 0 && j < wb.sheets.length) {
           moveSheet(wb, i, j);
           this.renderTabs();
@@ -1292,6 +1371,18 @@ export class App implements GridHost {
       case 'filter': return this.toggleFilter();
       case 'filterClear': return sheet.filter && (clearFilter(wb, sheet), grid.invalidate());
       case 'filterReapply': return sheet.filter && (applyFilter(wb, sheet), grid.invalidate());
+      case 'validation': return tools.openValidation(this);
+      case 'removeDuplicates': return tools.openRemoveDuplicates(this);
+      case 'textToColumns': return tools.openTextToColumns(this);
+      case 'goalSeek': return tools.openGoalSeek(this);
+      // ---- notes & links ----
+      case 'note': return tools.openNote(this);
+      case 'noteDelete': return tools.deleteNotes(this);
+      case 'noteNext': return tools.nextNote(this, 1);
+      case 'notePrev': return tools.nextNote(this, -1);
+      case 'link': return tools.openLinkDialog(this);
+      case 'linkOpen': return void this.cellExtras.openLink();
+      case 'linkRemove': return tools.removeLinks(this);
       // ---- formulas ----
       case 'autosum': return this.autosum((arg as string) ?? 'SUM');
       case 'insertFunction': return dlg.openInsertFunction(this);
@@ -1348,12 +1439,18 @@ export class App implements GridHost {
     }
   }
 
+  /** The visible sheet at position i, or the closest one to it. */
+  private shownSheet(i: number): Sheet {
+    const all = this.wb.sheets;
+    return all.slice(Math.max(0, i)).find((s) => !s.hidden) ?? all.slice(0, i).reverse().find((s) => !s.hidden) ?? all[0];
+  }
+
   private afterHistory(e: { sheetId?: number; rect?: Rect }): void {
     if (e.sheetId !== undefined) {
       const s = this.wb.sheetById(e.sheetId);
-      if (s && this.wb.sheets.includes(s) && s !== this.sheet) this.grid.setSheet(s);
+      if (s && !s.hidden && this.wb.sheets.includes(s) && s !== this.sheet) this.grid.setSheet(s);
     }
-    if (!this.wb.sheets.includes(this.sheet)) this.grid.setSheet(this.wb.sheets[0]);
+    if (!this.wb.sheets.includes(this.sheet) || this.sheet.hidden) this.grid.setSheet(this.shownSheet(0));
     if (e.rect && e.sheetId !== undefined) {
       const r = e.rect;
       if (r.r2 - r.r1 < 100000) {
@@ -1677,6 +1774,10 @@ export class App implements GridHost {
         void messageBox('Sheetly', 'Reference is not valid.');
         return;
       }
+      if (s.hidden) {
+        void messageBox('Sheetly', `The sheet "${s.name}" is hidden. Right-click a sheet tab and choose Unhide to show it.`);
+        return;
+      }
       sheet = s;
       ref = t.slice(bang + 1);
     }
@@ -1692,7 +1793,7 @@ export class App implements GridHost {
       if (m) {
         const sn = m[1] ? this.wb.sheetByName(m[1]) : this.sheet;
         const r = parseRect(m[2]);
-        if (sn && r) {
+        if (sn && r && !sn.hidden) {
           if (sn !== this.sheet) this.setActiveSheet(sn);
           this.selectRectKeepActive(r);
           return;
@@ -1736,7 +1837,7 @@ export class App implements GridHost {
     this.changeCount = 0;
     this.autosavedCount = 0;
     Object.assign(this.doc, { path: null, name: 'Book1', dirty: false, kind: 'xlsx' as DocKind }, doc);
-    this.grid.setSheet(wb.sheets[Math.min(active, wb.sheets.length - 1)]);
+    this.grid.setSheet(this.shownSheet(Math.min(active, wb.sheets.length - 1)));
     this.renderTabs();
     this.refreshAll();
     this.updateTitle();
@@ -1787,7 +1888,12 @@ export class App implements GridHost {
   }
 
   private parseFile(bytes: Uint8Array, e: string): { wb: Workbook; kind: DocKind; active: number } {
-    if (e === 'csv' || e === 'txt') return { wb: readCSV(new TextDecoder('utf-8').decode(bytes)), kind: 'csv', active: 0 };
+    const text = () => new TextDecoder('utf-8').decode(bytes);
+    if (e === 'csv' || e === 'txt') return { wb: readCSV(text()), kind: 'csv', active: 0 };
+    if (e === 'tsv' || e === 'tab') return { wb: readTSV(text()), kind: 'tsv', active: 0 };
+    if (e === 'html' || e === 'htm') return { wb: readHTML(text()), kind: 'html', active: 0 };
+    if (e === 'ods') return { wb: readOds(bytes), kind: 'ods', active: 0 };
+    if (e === 'xls' || (bytes[0] === 0xd0 && bytes[1] === 0xcf)) return { wb: readXls(bytes), kind: 'xls', active: 0 };
     if (e === 'sheetly') {
       const { wb, active } = fromJSON(new TextDecoder().decode(bytes));
       return { wb, kind: 'sheetly', active };
@@ -1803,15 +1909,11 @@ export class App implements GridHost {
   async saveAs(forceKind?: DocKind): Promise<boolean> {
     const base = this.doc.name.replace(/\.[^.]+$/, '');
     const kind = forceKind ?? this.doc.kind;
-    const filters =
-      kind === 'csv'
-        ? [{ name: 'CSV (Comma delimited)', extensions: ['csv'] }, { name: 'Excel Workbook', extensions: ['xlsx'] }, { name: 'Sheetly Workbook', extensions: ['sheetly'] }]
-        : kind === 'sheetly'
-          ? [{ name: 'Sheetly Workbook', extensions: ['sheetly'] }, { name: 'Excel Workbook', extensions: ['xlsx'] }, { name: 'CSV (Comma delimited)', extensions: ['csv'] }]
-          : [{ name: 'Excel Workbook', extensions: ['xlsx'] }, { name: 'CSV (Comma delimited)', extensions: ['csv'] }, { name: 'Sheetly Workbook', extensions: ['sheetly'] }];
+    const types = [...FILE_TYPES.filter((t) => t.kind === kind), ...FILE_TYPES.filter((t) => t.kind !== kind)];
+    const filters = types.map((t) => ({ name: t.name, extensions: [t.kind] }));
     let path = await fs.pickSave(`${base}.${kind}`, filters);
     if (!path) return false;
-    if (!/\.(xlsx|csv|sheetly)$/i.test(path)) path += '.' + filters[0].extensions[0];
+    if (!isKind(fs.ext(path)) && !/\.(txt|tab|htm)$/i.test(path)) path += '.' + filters[0].extensions[0];
     return this.writeTo(path);
   }
 
@@ -1819,17 +1921,13 @@ export class App implements GridHost {
     try {
       if (this.grid.editor.active) this.grid.commitEdit('none');
       const e = fs.ext(path);
-      if (e === 'csv') {
-        if (this.wb.sheets.length > 1) {
-          const r = await messageBox('Sheetly', 'The selected file type does not support workbooks that contain multiple sheets.\n\nOnly the active sheet will be saved. Do you want to continue?', ['Save', 'Cancel']);
-          if (r !== 'Save') return false;
-        }
-        await fs.writeBytes(path, new TextEncoder().encode(writeCSV(this.wb, this.sheet)));
-      } else if (e === 'sheetly') await fs.writeBytes(path, new TextEncoder().encode(toJSON(this.wb, this.wb.sheets.indexOf(this.sheet))));
-      else await fs.writeBytes(path, writeXlsx(this.wb));
+      const alias: Record<string, DocKind> = { txt: 'csv', tab: 'tsv', htm: 'html' };
+      const kind: DocKind = isKind(e) ? e : alias[e] ?? 'xlsx';
+      if (!(await this.confirmFormat(kind, 'Save', path))) return false;
+      await fs.writeBytes(path, this.encode(kind));
       this.doc.path = path;
       this.doc.name = fs.baseName(path);
-      this.doc.kind = (e === 'csv' ? 'csv' : e === 'sheetly' ? 'sheetly' : 'xlsx') as DocKind;
+      this.doc.kind = kind;
       this.doc.dirty = false;
       this.autosavedCount = this.changeCount;
       fs.pushRecent(path);
@@ -1843,35 +1941,57 @@ export class App implements GridHost {
     }
   }
 
-  /** Write a copy in an export-only format. The open document keeps its own file and format. */
-  async exportAs(kind: ExportKind): Promise<boolean> {
-    const info = EXPORT_FORMATS[kind];
-    if (this.grid.editor.active) this.grid.commitEdit('none');
-    if (info.sheets === 'active' && this.wb.sheets.length > 1) {
-      const r = await messageBox('Sheetly', `${info.name} files hold one sheet.\n\nOnly the active sheet will be exported. Do you want to continue?`, ['Export', 'Cancel']);
-      if (r !== 'Export') return false;
+  /** The workbook as the bytes of a file of this kind. */
+  private encode(kind: DocKind, title = this.doc.name.replace(/\.[^.]+$/, '')): Uint8Array {
+    const text = (t: string) => new TextEncoder().encode(t);
+    switch (kind) {
+      case 'csv': return text(writeCSV(this.wb, this.sheet));
+      case 'tsv': return text(writeTSV(this.wb, this.sheet));
+      case 'sheetly': return text(toJSON(this.wb, this.wb.sheets.indexOf(this.sheet)));
+      case 'html': return text(writeHTML(this.wb, title));
+      case 'ods': return writeOds(this.wb);
+      case 'xls': return writeXls(this.wb);
+      default: return writeXlsx(this.wb);
+    }
+  }
+
+  private lossyOk: string | null = null;
+  /** Warn when the format cannot hold the whole workbook. Saving to the same file again does not ask twice. */
+  private async confirmFormat(kind: DocKind, verb: 'Save' | 'Export', path?: string): Promise<boolean> {
+    const ask = async (msg: string) => (await messageBox('Sheetly', msg + `\n\nDo you want to continue?`, [verb, 'Cancel'])) === verb;
+    const key = `${kind}|${path ?? ''}`;
+    if (path && this.lossyOk === key) return true;
+    if ((kind === 'csv' || kind === 'tsv') && this.wb.sheets.length > 1) {
+      if (!(await ask('The selected file type does not support workbooks that contain multiple sheets.\n\nOnly the active sheet will be saved.'))) return false;
     }
     if (kind === 'xls') {
       const big = this.wb.sheets.some((s) => {
         const u = s.usedRect();
         return !!u && (u.r2 >= XLS_MAX_ROWS || u.c2 >= XLS_MAX_COLS);
       });
-      if (big) {
-        const r = await messageBox('Sheetly', `Excel 97-2003 files hold at most ${XLS_MAX_ROWS.toLocaleString()} rows and ${XLS_MAX_COLS} columns.\n\nData outside that area will be left out. Do you want to continue?`, ['Export', 'Cancel']);
-        if (r !== 'Export') return false;
-      }
+      if (big && !(await ask(`Excel 97-2003 files hold at most ${XLS_MAX_ROWS.toLocaleString()} rows and ${XLS_MAX_COLS} columns.\n\nData outside that area will be left out.`))) return false;
     }
+    if ((kind === 'xls' || kind === 'html') && this.wb.allFormulaCells() > 0) {
+      if (!(await ask(`${kind === 'xls' ? 'Excel 97-2003' : 'Web Page'} files made by Sheetly keep the results of formulas, not the formulas themselves.\n\nKeep a copy as an Excel Workbook (.xlsx) if you want to edit the formulas later.`))) return false;
+    }
+    if (['csv', 'tsv', 'html', 'ods', 'xls'].includes(kind) && this.wb.sheets.some((s) => s.charts.length)) {
+      if (!(await ask('Charts can only be saved in Excel Workbook (.xlsx) and Sheetly (.sheetly) files.\n\nThis file will not include them.'))) return false;
+    }
+    if (path) this.lossyOk = key;
+    return true;
+  }
+
+  /** Write a copy in another format. The open document keeps its own file and format. */
+  async exportAs(kind: ExportKind): Promise<boolean> {
+    const info = EXPORT_FORMATS[kind];
+    if (this.grid.editor.active) this.grid.commitEdit('none');
+    if (!(await this.confirmFormat(kind, 'Export'))) return false;
     const base = this.doc.name.replace(/\.[^.]+$/, '');
     let path = await fs.pickSave(`${base}.${kind}`, [{ name: info.name, extensions: [kind] }]);
     if (!path) return false;
     if (fs.ext(path) !== kind) path += '.' + kind;
     try {
-      let bytes: Uint8Array;
-      if (kind === 'tsv') bytes = new TextEncoder().encode(writeTSV(this.wb, this.sheet));
-      else if (kind === 'html') bytes = new TextEncoder().encode(writeHTML(this.wb, base));
-      else if (kind === 'ods') bytes = writeOds(this.wb);
-      else bytes = writeXls(this.wb);
-      await fs.writeBytes(path, bytes);
+      await fs.writeBytes(path, this.encode(kind, base));
       toast('Exported ' + fs.baseName(path));
       return true;
     } catch (err) {
