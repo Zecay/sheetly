@@ -240,6 +240,58 @@ export async function dataDelete(name: string): Promise<void> {
   }
 }
 
+// ---- recovery copies ----
+// Every window or browser tab has its own copy, and a lock that lives as long as it does. So a new window offers
+// only what a crashed one left behind, and never touches the copy of a window that is still open.
+const webLocks = (): LockManager | undefined => (typeof navigator === 'undefined' ? undefined : navigator.locks);
+/** Hold a lock until the tab is gone. False when another tab has it. */
+function holdLock(name: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    webLocks()!
+      .request(name, { ifAvailable: true }, (lock) => {
+        resolve(!!lock);
+        return lock ? new Promise<void>(() => {}) : undefined;
+      })
+      .catch(() => resolve(false));
+  });
+}
+let own: Promise<string> | null = null;
+/** The name this window keeps its recovery copy under. */
+export function recoveryName(): Promise<string> {
+  own ??= (async () => {
+    try {
+      if (isTauri) return (await invoke('recovery_own')) as string;
+      if (!webLocks()) return 'recovery.json';
+      const name = `recovery-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+      await holdLock(name);
+      return name;
+    } catch {
+      return 'recovery.json';
+    }
+  })();
+  return own;
+}
+/** Copies left by windows that are gone, newest first. */
+export async function recoveryLeft(): Promise<string[]> {
+  try {
+    if (isTauri) return (await invoke('recovery_left')) as string[];
+    const keys = (await idb('readonly', (s) => s.getAllKeys())).map(String).filter((k) => /^recovery(-.*)?\.json$/.test(k));
+    const held = new Set((await webLocks()?.query())?.held?.map((l) => l.name));
+    return keys.filter((k) => !held.has(k)).sort().reverse();
+  } catch {
+    return [];
+  }
+}
+/** Take over a leftover copy; false when another window was faster. */
+export async function recoveryClaim(name: string): Promise<boolean> {
+  try {
+    if (isTauri) return (await invoke('recovery_claim', { name })) as boolean;
+    return !webLocks() || (await holdLock(name));
+  } catch {
+    return false;
+  }
+}
+
 // ---- recent files ----
 export interface Recent {
   path: string;

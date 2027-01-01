@@ -239,7 +239,7 @@ function drawAxes(ctx: CanvasRenderingContext2D, chart: Chart, data: ChartData, 
   let xs = { lo: 0, hi: 1, step: 1 };
   if (scatterX) {
     const vals = data.xs!.filter((x): x is number => x !== null);
-    xs = niceScale(Math.min(...vals), Math.max(...vals), Math.max(3, Math.floor((r - l) / 80)));
+    xs = niceScale(vals.reduce((a, v) => Math.min(a, v), Infinity), vals.reduce((a, v) => Math.max(a, v), -Infinity), Math.max(3, Math.floor((r - l) / 80)));
   }
   ctx.font = `11px ${FONT}`;
   // value-axis labels width / category labels height

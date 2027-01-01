@@ -3,6 +3,62 @@
 All notable changes to Sheetly are listed here, newest first.
 Sheetly is in early **alpha**: expect bugs, and please report them in the GitHub issues.
 
+## Unreleased
+
+Added:
+
+- Tables in `.xlsx` files are read and kept, and formulas that use their column names work, such as `=SUM(Table1[Pay])` and `=[@Pay]*2`. Renaming a column header updates the formulas. There is no button to make a new table yet.
+- Sheetly shows a short message when a file has pictures, shapes, sparklines or charts that it can keep but not show.
+- Copying and pasting tables keeps their formatting between Sheetly and Excel, Word and web pages: fonts, colors, borders, number formats and merged cells. Excel gets the exact numbers, not the rounded ones on screen.
+- A page that says what works between Sheetly and Excel, Word and other formats: [COMPATIBILITY.md](COMPATIBILITY.md).
+
+Fixed:
+
+- Saving an `.xlsx` file no longer removes what Sheetly cannot edit. These now stay in the file, and move along when you insert or delete rows and columns:
+  - sheet and workbook protection (Sheetly does not enforce it), locked cells and hidden formulas
+  - row and column groups, page setup, headers and footers, page breaks, print areas and titles
+  - pictures, shapes, sparklines and chart types Sheetly cannot draw
+  - mixed formatting inside a cell, rotated text, gradient and pattern fills, diagonal borders, the file's theme and whole-column formatting
+  - filter criteria (except filters by color), hidden names, links to other workbooks and their last results, and the file's author and title
+- Charts from Excel keep all their formatting until you edit them in Sheetly.
+- Dropdown lists that use cells on another sheet are no longer lost.
+- Before saving, one message lists everything that would be lost: macros, PivotTables, slicers and similar in `.xlsx` files (with Save As to keep the original), and formulas, formatting, notes, charts and more in `.csv`, `.tsv`, `.html`, `.ods` and `.xls` files.
+- Saving an opened `.xlsm` file asks for a new `.xlsx` name instead of writing a file that Excel cannot open.
+- Every open window or browser tab now keeps its own recovery copy. Before, opening a second file asked about the unsaved work of the first window, and closing it deleted the copy that would bring that work back after a crash.
+- On phones held sideways the ribbon folds away too, so the sheet has room, and menus on all touch screens have larger rows.
+- Found by opening Sheetly's files in the desktop version of Excel:
+  - One formula that Excel cannot read no longer makes it refuse the whole `.xlsx` file. This happened with a wrong number of arguments (`=LEN(A1,2)`), values where a function needs cells (`=COUNTIF(5,5)`), `=CEILING(A1)` and `=FLOOR(A1)` without a second argument, extremely large or small numbers, unknown names such as `C` or `R2D2`, `=+2:3`, and links to a workbook the file does not have. Sheetly shows these formulas as before when you open the file again, except that `CEILING` and `FLOOR` get `,1`, `+2:3` gets brackets, and missing links become `#REF!`.
+  - Numbers, line breaks and changed formulas in a table's total row, results that spill into a table, sheets named `TRUE` or `FALSE`, and color rules or dropdown lists with `{1,2}` or table names no longer stop Excel from opening the file.
+  - `AGGREGATE` works in both directions, and formulas that calculate with whole columns, `INDIRECT` or `OFFSET` give the same result in Excel.
+  - `.ods` files: wildcards, upper and lower case, and array formulas work the same in Excel. `.html` files: text such as `-2^2` stays text.
+  - Small numbers joined to text are written out (`0.0000001`), `DAY`, `MONTH` and `YEAR` of an empty cell give 0, 1 and 1900, `PRODUCT` of empty cells is 0, `AVERAGEA`, `MAXA` and `MINA` count a number typed as text, `XOR` without any values is `#VALUE!`, and `COUNTA` counts blanks inside arrays.
+- Found by asking Excel and Sheetly the same 35,000 questions:
+  - Typing: dates, times, fractions, currencies and percentages are recognized as in Excel, and get the same number format.
+  - Number formats: fractions, conditions such as `[>100]`, scaling commas, fill characters, elapsed time and dates that are too large look the same.
+  - Functions: many answers for unusual arguments, and text with emoji. `A1:INDEX(...)`, joined ranges `(A1,B2)`, crossing ranges `A1:B5 B2:D2`, `AREAS`, `INDIRECT` with R1C1 addresses and `ROW` of a range work.
+  - The fill handle continues the same series, and sorting puts text, punctuation, upper and lower case in the same order.
+  - Names and formulas follow cells that are moved, and formulas show `#REF!` when the cells they use are overwritten by a move.
+  - Conditional formatting colors the same cells, also for text rules, blanks and errors.
+  - Texts longer than 32,767 characters are cut off or give an error, as in Excel.
+- Files made by Excel keep more of their look: the file's standard font, exact shades of theme colors, all line styles and rare alignments.
+- `.ods` files keep number formats with all their parts, fonts, names, hidden sheets and rows, tab colors, exact times and every space. `.xls` files keep hidden sheets, frozen panes and the standard font.
+- Web pages saved by Excel open with the right rows, number formats and formatting.
+- Copying a filtered list leaves out the hidden rows, as in Excel.
+- Text that starts with `=` stays text when it is copied to Excel.
+- Formulas whose result would be enormous, such as `=A:A*2:3` or `=VSTACK(A:A,2:3)`, give an error and no longer crash Sheetly.
+- Text no longer shows in the font of the workbook that was open before.
+- Found with new random testers that click, type and edit by themselves:
+  - Sheetly no longer freezes when you fill, AutoSum, format, sort, filter, copy or paste whole columns or a whole sheet, or when you save a sheet with a value in a far corner. Fills and copies that are too large show a message.
+  - Choosing a date format for a very large number no longer causes an error; the cell shows `#####`, as in Excel. Saving such a cell to `.ods` works.
+  - Formulas over whole columns count the empty rows too, such as `=SUMPRODUCT(--(A:A=""))`.
+  - `VSTACK`, `HSTACK`, `TRANSPOSE`, `SORT`, `UNIQUE` and similar functions use the full size of a range, including empty cells at its end, as in Excel.
+  - Circular formulas always show `#CIRC!`, in whatever order they were typed. So does a formula whose result would fill the cells it reads.
+  - `COMBIN`, `POISSON.DIST`, `NETWORKDAYS` and `WORKDAY` no longer hang on huge numbers.
+  - Table headers stay text and different from each other, and undo after renaming one restores the formulas.
+  - Formulas that name a sheet before it exists work once you add that sheet.
+  - AutoSum on a single selected row puts the total to its right, and on a single column below it.
+  - `@{1,2;3,4}` and formulas such as `@(@A1=B1:B3)` are saved correctly in `.xlsx`, and an empty workbook saved as `.html` can be opened again.
+
 ## 0.3.0-alpha
 
 Added:

@@ -2076,6 +2076,24 @@ html,
 body {
   overscroll-behavior: none;
 }
+/* touch screens wider than a phone: tablets, and phones held sideways */
+@media (pointer: coarse) {
+  .menu-item {
+    min-height: 34px;
+  }
+  .menu {
+    max-height: calc(100dvh - 8px);
+    overflow-y: auto;
+  }
+}
+/* a phone held sideways is wide but very low: the ribbon folds away there too */
+@media (pointer: coarse) and (max-height: 480px) {
+  body.rb-closed #ribbon {
+    height: 0;
+    padding: 0;
+    border-bottom: 0;
+  }
+}
 @media (max-width: 760px) {
   #app {
     grid-template-rows: 38px 34px auto auto 1fr 32px 26px;

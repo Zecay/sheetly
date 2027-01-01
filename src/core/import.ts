@@ -1,13 +1,13 @@
 // Readers for the formats Sheetly can export: .tsv, .html, .ods (OpenDocument) and .xls (Excel 97-2003, BIFF8).
 // They read files from Sheetly and from other programs (Excel, LibreOffice, Google Sheets).
 import { strFromU8, unzipSync } from 'fflate';
-import { MAX_COLS, MAX_ROWS, Rect, cellKey } from './addr';
+import { MAX_COLS, MAX_ROWS, Rect, cellKey, keyCol, keyRow } from './addr';
 import { readCSV } from './csv';
-import { Border, Cell, CellStyle, Sheet, Workbook, cleanSheetName } from './model';
+import { Border, Cell, CellStyle, Sheet, Workbook, cleanSheetName, isValidDefinedName } from './model';
 import { BUILTIN_FORMATS, isDateFormat } from './numfmt';
-import { applyInput, dropArrayValues, normalizeSheetNames } from './ops';
+import { applyInput, dropArrayValues, normalizeSheetNames, parseTSV } from './ops';
 import { parseFormula } from './parser';
-import { E, Value, errFromCode, ymdToSerial } from './values';
+import { E, FErr, Value, errFromCode, ymdToSerial } from './values';
 import { INDEXED } from './xlsx';
 import { XNode, child, kids, parseXml } from './xml';
 
@@ -118,7 +118,7 @@ function cssBorder(s: string | undefined): Border | undefined {
     else color = cssColor(p) ?? color;
   }
   if (width <= 0) return undefined;
-  const st: Border['style'] = style === 'dashed' ? 'dashed' : style === 'dotted' ? (width < 0.75 ? 'hair' : 'dotted') : style === 'double' ? 'double' : width >= 2.6 ? 'thick' : width >= 1.6 ? 'medium' : width < 0.5 ? 'hair' : 'thin';
+  const st: Border['style'] = style === 'dashed' ? 'dashed' : style === 'dotted' ? (width < 0.75 ? 'hair' : 'dotted') : style === 'double' ? 'double' : width > 2.7 ? 'thick' : width >= 1.6 ? 'medium' : width < 0.5 ? 'hair' : 'thin';
   return { style: st, color };
 }
 
@@ -156,7 +156,7 @@ function parseAttrs(s: string): Record<string, string> {
 
 function parseDecls(s: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const d of s.split(';')) {
+  for (const d of s.match(/(?:"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'|[^;])+/g) ?? []) {
     const i = d.indexOf(':');
     if (i > 0) out[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim().replace(/\s*!important$/i, '');
   }
@@ -216,6 +216,7 @@ interface HtmlCell {
   attrs: Record<string, string>;
   tag: string;
   bold: boolean;
+  inner?: Record<string, string>; // how the first text in the cell looks: Word puts that on the text, not on the cell
 }
 interface HtmlTable {
   name: string;
@@ -224,19 +225,24 @@ interface HtmlTable {
 }
 
 /** Tables of an HTML page, with their cells' text. Nested tables become text of the outer cell. */
-function htmlTables(src: string): { tables: HtmlTable[]; rules: Map<string, Record<string, string>>; preserve: boolean } {
+const EXCEL_PAGE = /content=["']?(Excel\.Sheet|Microsoft Excel)|xmlns:x=["']?urn:schemas-microsoft-com:office:excel/i;
+
+function htmlTables(src: string): { tables: HtmlTable[]; rules: Map<string, Record<string, string>>; preserve: boolean; excel: boolean; rest: string } {
   const rules = new Map<string, Record<string, string>>();
   for (const m of src.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) {
     for (const r of m[1].replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)) {
       const decls = parseDecls(r[2]);
       for (const sel of r[1].split(',')) {
-        const cm = /^\s*(?:td|th)?\.([\w-]+)\s*$/i.exec(sel);
-        if (cm) rules.set(cm[1], { ...(rules.get(cm[1]) ?? {}), ...decls });
+        const cm = /^\s*(?:(?:td|th)?\.([\w-]+)|(td))\s*$/i.exec(sel);
+        if (cm?.[2]) rules.set('<td>', { ...(rules.get('<td>') ?? {}), ...decls });
+        else if (cm) rules.set(cm[1], { ...(rules.get(cm[1]) ?? {}), ...decls });
       }
     }
   }
   const preserve = /<meta[^>]+content=["']?Sheetly/i.test(src);
-  const body = src.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|head|template)\b[\s\S]*?<\/\1\s*>/gi, '');
+  const excel = EXCEL_PAGE.test(src);
+  // Office puts what only old browsers need between <![if !support...]> and <![endif]>
+  const body = src.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[if !support(Annotations|EmptyParas|Lists|MisalignedColumns|MisalignedRows)\]>[\s\S]*?<!\[endif\]>/gi, '').replace(/<!\[[^>]*\]>/g, '').replace(/<(script|style|head|template)\b[\s\S]*?<\/\1\s*>/gi, '');
   const tables: HtmlTable[] = [];
   let heading = '';
   let headText: string | null = null;
@@ -244,15 +250,24 @@ function htmlTables(src: string): { tables: HtmlTable[]; rules: Map<string, Reco
   let table: HtmlTable | null = null;
   let cell: HtmlCell | null = null;
   let boldDepth = 0;
+  let inline: { tag: string; css: Record<string, string> }[] = [];
   const tagRe = /<(\/?)([a-zA-Z][\w:-]*)([^>]*)>|([^<]+)/g;
   let m: RegExpExecArray | null;
   const addText = (t: string) => {
-    if (cell) cell.text += t;
+    if (cell) {
+      cell.text += t;
+      if (!cell.inner && t.trim()) {
+        const deco = inline.map((x) => x.css['text-decoration'] ?? '').join(' ');
+        cell.inner = Object.assign({}, ...inline.map((x) => x.css), deco.trim() ? { 'text-decoration': deco } : {}) as Record<string, string>;
+        for (const k of Object.keys(cell.inner)) if (!/^(color|font-size|font-family|font-weight|font-style|text-align|text-decoration|background|background-color)$/.test(k)) delete cell.inner[k];
+      }
+    }
     else if (headText !== null) headText += t;
   };
   while ((m = tagRe.exec(body))) {
     if (m[4] !== undefined) {
-      addText(decodeEntities(m[4]));
+      // line breaks in the page's own text are just spaces
+      addText(decodeEntities(preserve ? m[4] : m[4].replace(/[ \t\r\n\f]+/g, ' ')));
       continue;
     }
     const close = m[1] === '/';
@@ -301,7 +316,7 @@ function htmlTables(src: string): { tables: HtmlTable[]; rules: Map<string, Reco
     }
     if (tag === 'col' && !close) {
       const a = parseAttrs(m[3]);
-      const w = lengthPx(parseDecls(a.style ?? '').width) ?? lengthPx(a.width);
+      const w = /display:\s*none/i.test(a.style ?? '') ? -1 : lengthPx(parseDecls(a.style ?? '').width) ?? lengthPx(a.width);
       const span = Math.max(1, Math.min(1000, parseInt(a.span ?? '1', 10) || 1));
       for (let k = 0; k < span; k++) table.cols.push(w ?? 0);
     } else if (tag === 'tr') {
@@ -310,44 +325,105 @@ function htmlTables(src: string): { tables: HtmlTable[]; rules: Map<string, Reco
     } else if (tag === 'td' || tag === 'th') {
       if (!close) {
         if (!table.rows.length) table.rows.push({ attrs: {}, cells: [] });
+        inline = [];
         cell = { text: '', attrs: parseAttrs(m[3]), tag, bold: boldDepth > 0 };
         table.rows[table.rows.length - 1].cells.push(cell);
       } else cell = null;
     } else if (tag === 'br') addText('\n');
-    else if (/^(p|div|li)$/.test(tag) && close) addText('\n');
+    if (cell && /^(p|div|span|font|b|strong|i|em|u|s|strike|del)$/.test(tag)) {
+      if (close) {
+        const at = inline.map((x) => x.tag).lastIndexOf(tag);
+        if (at >= 0) inline.length = at;
+      } else {
+        const a = parseAttrs(m[3]);
+        const css: Record<string, string> = parseDecls(a.style ?? '');
+        if (a.align) css['text-align'] ??= a.align.toLowerCase();
+        if (a.color) css.color ??= a.color;
+        if (a.face) css['font-family'] ??= a.face;
+        if (tag === 'b' || tag === 'strong') css['font-weight'] ??= 'bold';
+        if (tag === 'i' || tag === 'em') css['font-style'] ??= 'italic';
+        if (tag === 'u') css['text-decoration'] ??= 'underline';
+        if (/^(s|strike|del)$/.test(tag)) css['text-decoration'] ??= 'line-through';
+        inline.push({ tag, css });
+      }
+    }
+    if (/^(p|div|li)$/.test(tag) && close) addText('\n');
     else if (tag === 'b' || tag === 'strong') {
       boldDepth = Math.max(0, boldDepth + (close ? -1 : 1));
       if (!close && cell && !cell.text.trim()) cell.bold = true;
     }
   }
   if (table) tables.push(table);
-  return { tables, rules, preserve };
+  return { tables, rules, preserve, excel, rest: excel ? '' : body.replace(/<table\b[\s\S]*<\/table\s*>/i, '').replace(/<[^>]*>/g, '').replace(/&nbsp;|\s/g, '') };
+}
+
+const MSO_FORMATS: Record<string, string> = { 'short date': 'm/d/yyyy', 'medium date': 'd-mmm-yy', 'long date': 'dddd, mmmm d, yyyy', 'short time': 'h:mm', 'medium time': 'h:mm AM/PM', 'long time': 'h:mm:ss AM/PM', fixed: '0.00', standard: '#,##0.00', percent: '0.00%', scientific: '0.00E+00' };
+
+/** mso-number-format from a page or clipboard made by Office. */
+function msoFormatCode(s: string | undefined): string | undefined {
+  if (!s) return undefined;
+  let code = s.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/\\([0-9a-f]{4})|\\([^])/gi, (_m, hex?: string, ch?: string) => (hex ? String.fromCharCode(parseInt(hex, 16)) : ch ?? ''));
+  code = code.replace(/^\[ENG\]/, '');
+  return /^general$/i.test(code) ? undefined : MSO_FORMATS[code.toLowerCase()] ?? code;
+}
+
+/** What a copied table holds when the clipboard has one table and nothing else; otherwise null and the plain text counts. */
+export function clipTable(html: string, text: string): { wb: Workbook; rect: Rect } | null {
+  if (html.length > 30_000_000 || !/<table\b/i.test(html)) return null;
+  const { tables, rest } = htmlTables(html);
+  if (tables.length !== 1 || rest || !tables[0].rows.length) return null;
+  const wb = readHTML(html);
+  const sheet = wb.sheets[0];
+  const u = sheet.usedRect() ?? { r1: 0, c1: 0, r2: 0, c2: 0 };
+  const rect: Rect = { r1: 0, c1: 0, r2: u.r2, c2: u.c2 };
+  for (const m of sheet.merges) {
+    rect.r2 = Math.max(rect.r2, m.r2);
+    rect.c2 = Math.max(rect.c2, m.c2);
+  }
+  // a number in a column that was too narrow is only in the plain text
+  const plain = parseTSV(text);
+  if (plain.length === rect.r2 + 1)
+    for (const [k, cell] of Array.from(sheet.cells)) {
+      const t = plain[keyRow(k)][keyCol(k)];
+      if (typeof cell.v === 'string' && /^#{2,}$/.test(cell.v) && t && !/^#+$/.test(t)) putText(wb, sheet, keyRow(k), keyCol(k), t);
+    }
+  return { wb, rect };
 }
 
 export function readHTML(text: string): Workbook {
-  const { tables, rules, preserve } = htmlTables(text);
+  if (EXCEL_PAGE.test(text))
+    // Excel's line widths, as Excel draws them
+    text = text.replace(/(border[a-z-]*\s*:\s*)([\d.]+)pt\s+([a-z-]+)/gi, (_m, a: string, w: string, k: string) => a + (/^hairline$/i.test(k) ? '0.4px solid' : `${parseFloat(w) >= 1.5 ? 3 : parseFloat(w) >= 1 ? 2 : 1}px ${/^dot-/i.test(k) ? 'dashed' : k}`));
+  const { tables, rules, preserve, excel } = htmlTables(text);
+  if (!tables.length && /Excel Workbook Frameset/i.test(text)) throw new Error('Excel saved each sheet of this web page as a file of its own. Open them from the folder next to it: its name ends in "_files" and the sheets are called sheet001.html, sheet002.html and so on.');
   if (!tables.length) throw new Error('This web page has no table to open.');
   const wb = new Workbook();
+  const standard = excel ? htmlStyle(rules.get('<td>') ?? {}, {}) : {};
+  if (standard.font || standard.size) wb.keep.font = { name: standard.font ?? 'Calibri', size: standard.size ?? 11 };
   const fresh = { first: true };
   wb.transact('import', () => {
     for (const t of tables) {
       const sheet = addSheetNamed(wb, t.name, fresh);
       t.cols.forEach((w, c) => {
-        if (w > 0 && c < MAX_COLS) sheet.cols.set(c, Math.round(w));
+        if (w && c < MAX_COLS) sheet.cols.set(c, Math.max(0, Math.round(w)));
       });
       const taken = new Set<number>();
       let r = 0;
       for (const row of t.rows) {
         if (r >= MAX_ROWS) break;
-        const h = lengthPx(parseDecls(row.attrs.style ?? '').height) ?? lengthPx(row.attrs.height);
-        if (h && h > 0) sheet.rows.set(r, Math.round(h));
+        const rowCss = parseDecls(row.attrs.style ?? '');
+        const lines = excel ? Math.max(1, parseInt(rowCss['mso-xlrowspan'] ?? '1', 10) || 1) : 1; // one line for several empty rows
+        const h = lengthPx(rowCss.height) ?? lengthPx(row.attrs.height);
+        if (rowCss.display === 'none') sheet.rows.set(r, 0);
+        else if (lines === 1 && h && h > 0) sheet.rows.set(r, Math.round(h));
         let c = 0;
         for (const cell of row.cells) {
           while (taken.has(cellKey(r, c))) c++;
           if (c >= MAX_COLS) break;
           const cs = Math.max(1, Math.min(MAX_COLS - c, parseInt(cell.attrs.colspan ?? '1', 10) || 1));
           const rs = Math.max(1, Math.min(MAX_ROWS - r, parseInt(cell.attrs.rowspan ?? '1', 10) || 1, 10000));
-          if (cs > 1 || rs > 1) {
+          const loose = excel && /mso-ignore:\s*colspan/i.test(cell.attrs.style ?? ''); // text running over empty cells, not merged
+          if (!loose && (cs > 1 || rs > 1)) {
             sheet.merges.push({ r1: r, c1: c, r2: r + rs - 1, c2: c + cs - 1 });
             for (let rr = r; rr < r + rs; rr++) for (let cc = c; cc < c + cs; cc++) taken.add(cellKey(rr, cc));
           }
@@ -355,16 +431,36 @@ export function readHTML(text: string): Workbook {
           txt = preserve ? txt.replace(/\r\n?/g, '\n') : txt.replace(/[ \t\r\f]+/g, ' ').replace(/ *\n */g, '\n');
           txt = txt.replace(/^\n+|\n+$/g, '');
           if (!preserve) txt = txt.trim();
-          putText(wb, sheet, r, c, txt);
           // style: class rules, then inline style
+          let fmt: string | undefined;
           let st: CellStyle = cell.tag === 'th' || cell.bold ? { bold: true } : {};
+          if (/^(top|middle)$/i.test(cell.attrs.valign ?? '')) st.v = cell.attrs.valign.toLowerCase() as CellStyle['v'];
           for (const cls of (cell.attrs.class ?? '').split(/\s+/)) {
             const rule = cls && rules.get(cls);
             if (rule) st = htmlStyle(rule, st);
+            if (rule) fmt = msoFormatCode(rule['mso-number-format']) ?? fmt;
           }
           if (cell.attrs.style) st = htmlStyle(parseDecls(cell.attrs.style), st);
+          if (cell.attrs.style) fmt = msoFormatCode(parseDecls(cell.attrs.style)['mso-number-format']) ?? fmt;
           if (cell.attrs.bgcolor) st.fill = cssColor(cell.attrs.bgcolor) ?? st.fill;
           if (cell.attrs.align && /^(left|center|right|justify)$/i.test(cell.attrs.align)) st.h = cell.attrs.align.toLowerCase() as CellStyle['h'];
+          const indent = parseInt((rules.get((cell.attrs.class ?? '').split(/\s+/)[0]) ?? {})['mso-char-indent-count'] ?? parseDecls(cell.attrs.style ?? '')['mso-char-indent-count'] ?? '0', 10);
+          if (indent > 0) st.indent = Math.min(15, indent);
+          if (excel && /(?:^|;)\s*white-space:\s*normal/i.test(`${Object.entries(rules.get((cell.attrs.class ?? '').split(/\s+/)[0]) ?? {}).map((x) => x.join(':')).join(';')};${cell.attrs.style ?? ''}`)) st.wrap = true;
+          if (cell.inner) st = htmlStyle(cell.inner, st);
+          if (excel || cell.inner) for (const k of ['bold', 'italic', 'underline', 'strike'] as const) if (!st[k]) delete st[k];
+          if (st.color === '#000000') delete st.color;
+          if (st.font === wb.baseFont.name) delete st.font;
+          if (st.size === wb.baseFont.size) delete st.size;
+          if (fmt && (fmt !== '@' || !preserve)) st.fmt = fmt;
+          const exact = cell.attrs['x:num'] ? Number(cell.attrs['x:num']) : NaN;
+          if (Number.isFinite(exact)) wb.setValue(sheet, r, c, exact);
+          else if (cell.attrs['x:str'] !== undefined && txt) wb.setValue(sheet, r, c, cell.attrs['x:str'] || txt); // Office: this is text
+          else if (fmt === '@' && txt) wb.setValue(sheet, r, c, txt);
+          else putText(wb, sheet, r, c, txt);
+          const got = sheet.cells.get(cellKey(r, c))?.v;
+          // Excel writes out where numbers, TRUE and errors stand anyway
+          if (excel && cell.attrs.align && st.h === (typeof got === 'number' ? 'right' : typeof got === 'boolean' || got instanceof FErr ? 'center' : '')) delete st.h;
           if (Object.keys(st).length) {
             const old = sheet.cells.get(cellKey(r, c));
             const keep = old?.s ? wb.styleOf(old.s) : {};
@@ -372,7 +468,7 @@ export function readHTML(text: string): Workbook {
           }
           c += cs;
         }
-        r++;
+        r += lines;
       }
     }
   });
@@ -449,6 +545,7 @@ export function fromOpenFormula(src: string): string | null {
     } else if (ch === '|' && braces) out += ';';
     else if (ch === ';') out += ',';
     else if (ch === '~') out += ',';
+    else if (ch === '!') out += ' ';
     else out += ch;
   }
   out = out.replace(/\b(TRUE|FALSE)\(\)/gi, (_m, b: string) => b.toUpperCase());
@@ -466,21 +563,48 @@ interface OdsStyle {
   st: CellStyle;
 }
 
-function odsDataFormat(n: XNode, all: Map<string, XNode>, depth = 0): string | undefined {
-  // LibreOffice writes the positive part as a separate style and maps to it; use that part.
-  if (depth < 3) {
-    const map = kids(n, 'map').find((x) => /value\(\)\s*>=?\s*0/.test(x.attrs['style:condition'] ?? x.attrs.condition ?? ''));
-    const target = map && all.get(map.attrs['style:apply-style-name'] ?? map.attrs['apply-style-name'] ?? '');
-    if (target) return odsDataFormat(target, all, depth + 1);
+const ODS_FORMAT_COLORS: Record<string, string> = { '#000000': '[Black]', '#0000ff': '[Blue]', '#00ffff': '[Cyan]', '#00ff00': '[Green]', '#ff00ff': '[Magenta]', '#ff0000': '[Red]', '#ffffff': '[White]', '#ffff00': '[Yellow]' };
+
+/** A style with conditions: what applies to the other numbers stands in styles of their own. */
+function odsDataFormat(n: XNode, all: Map<string, XNode>): string | undefined {
+  const own = odsOneFormat(n);
+  const maps = kids(n, 'map').flatMap((m) => {
+    const target = all.get(m.attrs['style:apply-style-name'] ?? '');
+    const when = /value\(\)\s*(<=|>=|!=|<|>|=)\s*(-?[\d.]+)/.exec(m.attrs['style:condition'] ?? '');
+    const f = target && when ? odsOneFormat(target) : undefined;
+    return f !== undefined && when ? [{ when: when[1] + when[2], f }] : [];
+  });
+  if (!maps.length || own === undefined) return own || maps[0]?.f;
+  const of = (w: string) => maps.find((m) => m.when === w)?.f;
+  const pos = of('>0') ?? of('>=0');
+  const neg = of('<0');
+  if (pos !== undefined && (maps.length === 1 || neg !== undefined) && maps.every((m) => /^(>|>=|<|=)0$/.test(m.when))) {
+    if (maps.length === 1) return own === '-' + pos ? pos : `${pos};${own}`;
+    if (n.tag === 'text-style') return `${pos};${neg};${of('=0') ?? pos};${own}`;
+    return neg === '-' + pos && own === pos ? pos : `${pos};${neg};${own}`;
   }
+  return maps.slice(0, 2).map((m) => `[${m.when.replace('!=', '<>')}]${m.f}`).join(';') + ';' + own;
+}
+
+function odsOneFormat(n: XNode): string | undefined {
+  const color = ODS_FORMAT_COLORS[(child(n, 'text-properties')?.attrs['fo:color'] ?? '').toLowerCase()] ?? '';
+  const f = odsFormatBody(n);
+  return f === undefined ? undefined : color + f;
+}
+
+function odsFormatBody(n: XNode): string | undefined {
   const lit = (t: string) => (t === '' ? '' : /^[\s$\-+/():!^&'~{}<>=,.€£¥%]+$/.test(t) && !t.includes('%') ? t : '"' + t.replace(/"/g, '') + '"');
   const num = (x: XNode) => {
+    // no number of decimals given: as many as it takes
+    if (x.tag === 'number' && (x.attrs['number:decimal-places'] ?? x.attrs['decimal-places']) === undefined && x.attrs['number:grouping'] !== 'true' && !(parseInt(x.attrs['number:min-integer-digits'] ?? '1', 10) > 1)) return 'General';
     const dp = parseInt(x.attrs['number:decimal-places'] ?? x.attrs['decimal-places'] ?? '0', 10) || 0;
     const minInt = parseInt(x.attrs['number:min-integer-digits'] ?? x.attrs['min-integer-digits'] ?? '1', 10);
     const grouping = (x.attrs['number:grouping'] ?? x.attrs.grouping) === 'true';
     let int = minInt > 0 ? '0'.repeat(Math.min(minInt, 15)) : '#';
     if (grouping) int = '#,##' + (minInt > 0 ? '0' : '#');
     let s = int + (dp ? '.' + '0'.repeat(Math.min(dp, 30)) : '');
+    const factor = Number(x.attrs['number:display-factor'] ?? 1);
+    if (factor > 1) s += ','.repeat(Math.min(5, Math.round(Math.log10(factor) / 3)));
     if (x.tag === 'scientific-number') s += 'E+' + '0'.repeat(parseInt(x.attrs['number:min-exponent-digits'] ?? '2', 10) || 2);
     return s;
   };
@@ -489,12 +613,16 @@ function odsDataFormat(n: XNode, all: Map<string, XNode>, depth = 0): string | u
   if (tag === 'number-style' || tag === 'percentage-style' || tag === 'currency-style') {
     for (const k of n.children) {
       if (k.tag === 'number' || k.tag === 'scientific-number') out += num(k);
-      else if (k.tag === 'fraction') out += '# ?/?';
-      else if (k.tag === 'text') out += k.text.includes('%') ? lit(k.text.replace('%', '')) + '%' : lit(k.text);
+      else if (k.tag === 'fraction') {
+        const whole = k.attrs['number:min-integer-digits'];
+        const size = (x: string) => '?'.repeat(Math.min(Math.max(parseInt(k.attrs[x] ?? '1', 10) || 1, 1), 3));
+        out += (whole === undefined ? '' : parseInt(whole, 10) ? '0 ' : '# ') + size('number:min-numerator-digits') + '/' + (k.attrs['number:denominator-value'] ?? size('number:min-denominator-digits'));
+      } else if (k.tag === 'fill-character') out += '*' + (k.text || ' ');
+      else if (k.tag === 'text') out += tag === 'percentage-style' && k.text.includes('%') ? lit(k.text.replace('%', '')) + '%' : lit(k.text);
       else if (k.tag === 'currency-symbol') out += '"' + k.text.replace(/"/g, '') + '"';
     }
     if (tag === 'percentage-style' && !out.includes('%')) out += '%';
-    return out || undefined;
+    return out; // empty: shows nothing
   }
   if (tag === 'date-style' || tag === 'time-style') {
     const long = (x: XNode) => (x.attrs['number:style'] ?? x.attrs.style) === 'long';
@@ -521,7 +649,14 @@ function odsDataFormat(n: XNode, all: Map<string, XNode>, depth = 0): string | u
     if (ampm && !out.includes('AM/PM')) out += ' AM/PM';
     return out || undefined;
   }
-  if (tag === 'text-style') return '@';
+  if (tag === 'text-style') {
+    for (const k of n.children) {
+      if (k.tag === 'text-content') out += '@';
+      else if (k.tag === 'text') out += lit(k.text);
+      else if (k.tag === 'fill-character') out += '*' + (k.text || ' ');
+    }
+    return out || '@';
+  }
   return undefined;
 }
 
@@ -609,13 +744,20 @@ export function readOds(data: Uint8Array): Workbook {
   const cellStyles = new Map<string, OdsStyle>();
   const colWidth = new Map<string, number>();
   const rowHeight = new Map<string, number>();
+  const hiddenSheets = new Set<string>();
+  const tabColors = new Map<string, string>();
+  let standard: CellStyle = {}; // what cells look like when nothing is set
   const collect = (container: XNode | undefined) => {
     for (const n of container?.children ?? []) {
       const name = n.attrs['style:name'];
+      if (n.tag === 'default-style' && n.attrs['style:family'] === 'table-cell') standard = { ...odsCellStyle(n), ...standard };
       if (!name) continue;
       if (/-style$/.test(n.tag) && n.tag !== 'default-style') dataStyles.set(name, n);
       if (n.tag !== 'style') continue;
       const fam = n.attrs['style:family'];
+      const tab = fam === 'table' ? cssColor(child(n, 'table-properties')?.attrs['table:tab-color']) : undefined;
+      if (tab) tabColors.set(name, tab);
+      if (fam === 'table' && child(n, 'table-properties')?.attrs['table:display'] === 'false') hiddenSheets.add(name);
       if (fam === 'table-cell') cellStyles.set(name, { parent: n.attrs['style:parent-style-name'], data: n.attrs['style:data-style-name'], st: odsCellStyle(n) });
       else if (fam === 'table-column') {
         const w = lengthPx(child(n, 'table-column-properties')?.attrs['style:column-width']);
@@ -627,12 +769,15 @@ export function readOds(data: Uint8Array): Workbook {
       }
     }
   };
-  const stylesRoot = stylesDoc?.children.find((x) => x.tag === 'document-styles');
+  const stylesRoot = stylesDoc?.children.find((x) => x.tag === 'document-styles') ?? stylesDoc;
   collect(child(stylesRoot ?? { tag: '', attrs: {}, children: [], text: '' }, 'styles'));
   collect(child(stylesRoot ?? { tag: '', attrs: {}, children: [], text: '' }, 'automatic-styles'));
   collect(child(docRoot, 'automatic-styles'));
 
+  standard = { ...standard, ...cellStyles.get('Default')?.st };
   const wb = new Workbook();
+  const base = { name: standard.font ?? 'Calibri', size: standard.size ?? 11 };
+  if (base.name !== 'Calibri' || base.size !== 11) wb.keep.font = base;
   const styleCache = new Map<string, number>();
   const styleId = (name: string | undefined): number | undefined => {
     if (!name) return undefined;
@@ -658,8 +803,10 @@ export function readOds(data: Uint8Array): Workbook {
       const fmt = odsDataFormat(dn, dataStyles);
       if (fmt && fmt !== 'General') st.fmt = fmt;
     }
-    if (st.font === 'Calibri' || st.font === 'Carlito' || st.font === 'Liberation Sans' || st.font === 'Arial') delete st.font;
-    if (st.size === 11 || st.size === 10) delete st.size;
+    if (st.font === base.name) delete st.font;
+    if (st.size === base.size) delete st.size;
+    if (st.color === (standard.color ?? '#000000')) delete st.color;
+    for (const k of ['bold', 'italic', 'underline', 'strike'] as const) if (!st[k]) delete st[k];
     const id = Object.keys(st).length ? wb.styleIndex(st) : 0;
     styleCache.set(name, id);
     return id || undefined;
@@ -678,6 +825,8 @@ export function readOds(data: Uint8Array): Workbook {
   const fresh = { first: true };
   for (const tn of tableNodes) {
     const sheet = addSheetNamed(wb, tn.attrs['table:name'] ?? '', fresh);
+    if (hiddenSheets.has(tn.attrs['table:style-name'] ?? '')) sheet.hidden = true;
+    sheet.tabColor = tabColors.get(tn.attrs['table:style-name'] ?? '');
     // columns
     let c = 0;
     const colDefault: (string | undefined)[] = [];
@@ -791,6 +940,13 @@ export function readOds(data: Uint8Array): Workbook {
     }
   }
   for (const a of arrays) dropArrayValues(a.sheet, a.rect);
+  if (wb.sheets.every((x) => x.hidden)) wb.sheets[0].hidden = false;
+  for (const n of child(spreadsheet, 'named-expressions')?.children ?? []) {
+    const name = n.attrs['table:name'] ?? '';
+    const address = n.attrs['table:cell-range-address'];
+    const refers = address ? fromOpenFormula(`of:=[${address}]`) : fromOpenFormula(n.attrs['table:expression'] ?? '');
+    if (refers && isValidDefinedName(name)) wb.setName(name, refers);
+  }
   return finish(wb);
 }
 
@@ -1003,7 +1159,7 @@ export function readXls(file: Uint8Array): Workbook {
   const fonts: { size: number; bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: number; name: string }[] = [];
   const formats = new Map<number, string>();
   const xfs: Uint8Array[] = [];
-  const sheets: { pos: number; name: string; type: number }[] = [];
+  const sheets: { pos: number; name: string; type: number; hidden: boolean }[] = [];
   let date1904 = false;
   const sstParts: Uint8Array[] = [];
   let inSst = false;
@@ -1033,7 +1189,7 @@ export function readXls(file: Uint8Array): Workbook {
         break;
       }
       case 0x0085:
-        sheets.push({ pos: u32(d, 0), type: d[5], name: chars(d, 8, d[6], !!(d[7] & 1)) });
+        sheets.push({ pos: u32(d, 0), type: d[5], name: chars(d, 8, d[6], !!(d[7] & 1)), hidden: !!(d[4] & 3) });
         break;
       case 0x00fc:
         sstParts.push(d);
@@ -1048,6 +1204,9 @@ export function readXls(file: Uint8Array): Workbook {
   const color = (i: number): string | undefined => (i < 64 ? palette[i] : undefined);
 
   const wb = new Workbook();
+  // cells without a format use XF 15
+  const plain = fonts[xfs[15] && xfs[15].length > 1 ? (u16(xfs[15], 0) >= 4 ? u16(xfs[15], 0) - 1 : u16(xfs[15], 0)) : 0] ?? fonts[0];
+  if (plain?.name && plain.size && (plain.name !== 'Calibri' || plain.size !== 11)) wb.keep.font = { name: plain.name, size: plain.size };
   const xfCache = new Map<number, number>();
   const xfIsDate: boolean[] = [];
   const styleOfXf = (ix: number): number | undefined => {
@@ -1062,8 +1221,8 @@ export function readXls(file: Uint8Array): Workbook {
     const fi = u16(d, 0);
     const font = fonts[fi >= 4 ? fi - 1 : fi];
     if (font) {
-      if (font.name && font.name !== 'Calibri') st.font = font.name;
-      if (font.size && font.size !== 11) st.size = font.size;
+      if (font.name && font.name !== wb.baseFont.name) st.font = font.name;
+      if (font.size && font.size !== wb.baseFont.size) st.size = font.size;
       if (font.bold) st.bold = true;
       if (font.italic) st.italic = true;
       if (font.underline) st.underline = true;
@@ -1108,6 +1267,7 @@ export function readXls(file: Uint8Array): Workbook {
   const worksheets = sheets.filter((s) => s.type === 0);
   for (const info of worksheets) {
     const sheet = addSheetNamed(wb, info.name, fresh);
+    if (info.hidden && worksheets.some((x) => !x.hidden)) sheet.hidden = true;
     if (info.pos >= stream.length) continue;
     const recs = biffRecords(stream, info.pos);
     let pendingString: { r: number; c: number; s: number | undefined } | null = null;

@@ -83,7 +83,7 @@ export class ChartLayer {
       Object.assign(box.el.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: hgt + 'px' });
       box.el.classList.toggle('sel', this.selected === ch.id);
       const dpr = window.devicePixelRatio || 1;
-      const key = `${JSON.stringify(ch)}|${this.app.wb.dataVersion}|${z}|${dpr}|${this.app.dark}|${sheet.id}`;
+      const key = `${JSON.stringify({ ...ch, raw: undefined, rawState: undefined })}|${this.app.wb.dataVersion}|${z}|${dpr}|${this.app.dark}|${sheet.id}`;
       if (key !== box.key) {
         box.key = key;
         this.paint(box, ch, w, hgt, dpr);

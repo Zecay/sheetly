@@ -1,7 +1,8 @@
 // More worksheet functions: dynamic arrays, statistics, finance, text, dates, references.
 import { MAX_COLS, MAX_ROWS, a1 } from './addr';
-import { Arg, ArrVal, Ctx, FUNCS, FuncDef, compareValues, evalArg, evalNode, isArr, isRange, scalar, toBool, toMatrix, toStr } from './eval';
-import { INF, collectNums, dateArg, def, lazy, needRange, num, roundTo, str, sv } from './functions';
+import { Arg, ArrVal, Ctx, FUNCS, FuncDef, RangeVal, compareValues, evalArg, evalNode, isArr, isRange, scalar, toBool, toMatrix, toMatrixFull, toStr } from './eval';
+import { INF, LAST_DATE, blank, collectNums, dateArg, def, flag, lazy, needRange, num, roundTo, str, sv } from './functions';
+import { fixedDigits } from './numfmt';
 import { ParseError, parseFormula, quoteSheet } from './parser';
 import { E, FErr, Value, serialToYmd, weekdayOf, ymdToSerial } from './values';
 
@@ -18,9 +19,14 @@ function nums(list: (Arg | undefined)[], c: Ctx, defaults: number[] = []): numbe
   }
   return out;
 }
-/** A function of plain numbers. */
-function defNum(name: string, sig: string, desc: string, f: (...n: number[]) => number | FErr, min = 1, max = min, defaults: number[] = []) {
+/** A function of plain numbers. "bool" is the argument that is TRUE or FALSE, where other text is refused. */
+function defNum(name: string, sig: string, desc: string, f: (...n: number[]) => number | FErr, min = 1, max = min, defaults: number[] = [], bool = -1) {
   def(name, min, max, sig, desc, (a, c) => {
+    if (a[bool] !== undefined) {
+      const b = flag(a[bool], c);
+      if (b instanceof FErr) return b;
+      a = a.map((x, i) => (i === bool ? b : x));
+    }
     const n = nums(Array.from({ length: max }, (_, i) => a[i]), c, defaults);
     if (n instanceof FErr) return n;
     const r = f(...n);
@@ -51,28 +57,42 @@ const factorial = (n: number): number | FErr => {
   for (let i = 2; i <= Math.floor(n); i++) r *= i;
   return r;
 };
+const lnFactorial = (n: number): number => (n <= 170 ? Math.log(factorial(n) as number) : (n + 0.5) * Math.log(n) - n + 0.5 * Math.log(2 * Math.PI) + 1 / (12 * n) - 1 / (360 * n ** 3));
 defNum('FACT', 'number', 'Returns the factorial of a number.', factorial);
 const combin = (n: number, k: number): number | FErr => {
   n = Math.trunc(n);
   k = Math.trunc(k);
-  if (n < 0 || k < 0 || k > n) return E.NUM;
+  if (n < 0 || k < 0 || k > n || n > 2147483647) return E.NUM;
   let r = 1;
-  for (let i = 1; i <= Math.min(k, n - k); i++) r = (r * (n - i + 1)) / i;
+  for (let i = 1; i <= Math.min(k, n - k) && Number.isFinite(r); i++) r = (r * (n - i + 1)) / i;
+  if (!Number.isFinite(r)) return E.NUM;
   return Math.round(r) === r || r > 1e15 ? r : Math.round(r);
 };
 defNum('COMBIN', 'number, number_chosen', 'Returns the number of combinations for a given number of items.', combin, 2);
 defNum('PERMUT', 'number, number_chosen', 'Returns the number of permutations for a given number of items.', (n, k) => {
   n = Math.trunc(n);
   k = Math.trunc(k);
-  if (n < 0 || k < 0 || k > n) return E.NUM;
+  if (n < 0 || k < 0 || k > n || n > 2147483647) return E.NUM;
   let r = 1;
   for (let i = 0; i < k && Number.isFinite(r); i++) r *= n - i;
   return r;
 }, 2);
+/** Every value as a number; text that is none and TRUE/FALSE are #VALUE!, unlike in SUM. */
+function plainNums(args: Arg[], c: Ctx, logical = false): number[] | FErr {
+  const out: number[] = [];
+  for (const a of args)
+    for (const row of toMatrix(a))
+      for (const v of row) {
+        const n = typeof v === 'boolean' && !logical ? E.VALUE : num(v, c);
+        if (n instanceof FErr) return n;
+        out.push(n);
+      }
+  return out;
+}
 const gcd2 = (a: number, b: number): number => (b ? gcd2(b, a % b) : a);
 for (const [name, desc] of [['GCD', 'Returns the greatest common divisor.'], ['LCM', 'Returns the least common multiple.']]) {
   def(name, 1, INF, 'number1, [number2], ...', desc, (a, c) => {
-    const n = collectNums(a, c);
+    const n = plainNums(a, c);
     if (n instanceof FErr) return n;
     if (n.some((x) => x < 0)) return E.NUM;
     const ints = n.map(Math.floor);
@@ -82,21 +102,24 @@ for (const [name, desc] of [['GCD', 'Returns the greatest common divisor.'], ['L
 def('SUBTOTAL', 2, INF, 'function_num, ref1, [ref2], ...', 'Returns a subtotal in a list. 9 = sum, 1 = average, 2 = count, 3 = counta, 4 = max, 5 = min. Rows hidden by a filter are left out.', (a, c) => subtotal(a[0], a.slice(1), c, 0), { volatile: true });
 def('AGGREGATE', 3, INF, 'function_num, options, ref1, ...', 'Returns an aggregate in a list, with the option to ignore hidden rows and errors.', (a, c) => {
   const o = num(a[1], c);
-  return o instanceof FErr ? o : subtotal(a[0], a.slice(2), c, o);
+  if (o instanceof FErr) return o;
+  return o < 0 || o >= 8 ? E.VALUE : subtotal(a[0], a.slice(2), c, Math.trunc(o), true);
 }, { volatile: true });
-const SUBTOTALS = ['AVERAGE', 'COUNT', 'COUNTA', 'MAX', 'MIN', 'PRODUCT', 'STDEV.S', 'STDEV.P', 'SUM', 'VAR.S', 'VAR.P', 'MEDIAN', 'MODE', 'LARGE', 'SMALL'];
-function subtotal(fnArg: Arg, refs: Arg[], c: Ctx, options: number): Arg {
+const SUBTOTALS = ['AVERAGE', 'COUNT', 'COUNTA', 'MAX', 'MIN', 'PRODUCT', 'STDEV.S', 'STDEV.P', 'SUM', 'VAR.S', 'VAR.P', 'MEDIAN', 'MODE', 'LARGE', 'SMALL', 'PERCENTILE.INC', 'QUARTILE.INC', 'PERCENTILE.EXC', 'QUARTILE.EXC'];
+function subtotal(fnArg: Arg, refs: Arg[], c: Ctx, options: number, aggregate = false): Arg {
   const code = num(fnArg, c);
   if (code instanceof FErr) return code;
-  const name = SUBTOTALS[(Math.trunc(code) > 100 ? Math.trunc(code) - 100 : Math.trunc(code)) - 1];
+  const k = Math.trunc(code) - 1;
+  const name = aggregate ? SUBTOTALS[k] : SUBTOTALS.slice(0, 11)[k >= 100 ? k - 100 : k];
   if (!name) return E.VALUE;
+  if (k < 13 && refs.some((r) => !isRange(r) && !(isArr(r) && r.areas))) return E.VALUE; // only the later ones take arrays
   const skipErr = options === 2 || options === 3 || options === 6 || options === 7;
-  const withK = name === 'LARGE' || name === 'SMALL';
+  const withK = aggregate && k >= 13;
   const data = withK ? refs.slice(0, 1) : refs;
   const vals: Value[] = [];
-  for (const ref of data) {
+  for (const ref of data.flatMap((r) => (isArr(r) && r.areas ? r.areas : [r]))) {
     if (!isRange(ref)) {
-      for (const row of toMatrix(ref)) vals.push(...row);
+      for (const row of toMatrix(ref)) for (const v of row) if (!(skipErr && v instanceof FErr)) vals.push(v);
       continue;
     }
     const sheet = ref.sheet as typeof ref.sheet & { rows?: { sizes: Map<number, number> } };
@@ -112,13 +135,19 @@ function subtotal(fnArg: Arg, refs: Arg[], c: Ctx, options: number): Arg {
       }
     }
   }
+  if (name === 'COUNTA') return vals.length;
   const list: ArrVal = { k: 'arr', rows: vals.length ? vals.map((v) => [v]) : [[null]] };
   return FUNCS.get(name)!.fn!(withK ? [list, refs[1] ?? 1] : [list], c);
 }
 
+/** A range at its full size, blank cells included, as the size of the result depends on it. Whole columns stop at the data. */
+/** Cells a function may build. More than this takes the memory of the whole app. */
+const MAX_BUILT = 4_000_000;
+const sized = (a: Arg): Value[][] => (isRange(a) && (a.r2 - a.r1 + 1) * (a.c2 - a.c1 + 1) > 1_000_000 ? toMatrix(a) : toMatrixFull(a));
+
 // matrices
 function numMatrix(a: Arg): number[][] | FErr {
-  const m = toMatrix(a);
+  const m = sized(a);
   for (const row of m) for (const v of row) if (typeof v !== 'number') return v instanceof FErr ? v : E.VALUE;
   return m as number[][];
 }
@@ -128,6 +157,7 @@ def('MMULT', 2, 2, 'array1, array2', 'Returns the matrix product of two arrays.'
   if (x instanceof FErr) return x;
   if (y instanceof FErr) return y;
   if (x[0].length !== y.length) return E.VALUE;
+  if (x.length * y[0].length > MAX_BUILT || x.length * y[0].length * y.length > 1e10) return E.VALUE;
   return arr(x.map((row) => y[0].map((_, j) => row.reduce((s, v, k) => s + v * y[k][j], 0))));
 }, { array: true });
 /** Gauss-Jordan elimination: determinant and inverse. */
@@ -178,7 +208,7 @@ const devsq = (n: number[]) => {
   return n.reduce((s, x) => s + (x - m) ** 2, 0);
 };
 defList('GEOMEAN', 'Returns the geometric mean.', (n) => (!n.length || n.some((x) => x <= 0) ? E.NUM : Math.exp(mean(n.map(Math.log)))));
-defList('HARMEAN', 'Returns the harmonic mean.', (n) => (!n.length || n.some((x) => x <= 0) ? E.NUM : n.length / n.reduce((s, x) => s + 1 / x, 0)));
+defList('HARMEAN', 'Returns the harmonic mean.', (n) => (!n.length ? E.NA : n.some((x) => x <= 0) ? E.NUM : n.length / n.reduce((s, x) => s + 1 / x, 0)));
 defList('AVEDEV', 'Returns the average of the absolute deviations from the mean.', (n) => (n.length ? mean(n.map((x) => Math.abs(x - mean(n)))) : E.NUM));
 defList('DEVSQ', 'Returns the sum of squares of deviations.', (n) => (n.length ? devsq(n) : E.NUM));
 defList('SKEW', 'Returns the skewness of a distribution.', (n) => {
@@ -199,7 +229,17 @@ const isNumCell = (v: Value) => typeof v === 'number';
 for (const [name, base] of [['AVERAGEA', 'AVERAGE'], ['MAXA', 'MAX'], ['MINA', 'MIN']])
   def(name, 1, INF, 'value1, [value2], ...', `Like ${base}, but text counts as 0 and TRUE as 1.`, (a, c) => {
     const vals: Value[][] = [];
-    for (const x of a) for (const row of toMatrix(x)) for (const v of row) if (v !== null) vals.push([typeof v === 'string' ? 0 : typeof v === 'boolean' ? (v ? 1 : 0) : v]);
+    for (const x of a) {
+      if (!isRange(x) && !isArr(x) && typeof x === 'string') { // typed in the formula, so it has to be a number
+        const n = num(x, c);
+        if (n instanceof FErr) return n;
+        vals.push([n]);
+      } else if (x === null) vals.push([0]);
+      else if (isArr(x)) { // in an array TRUE does not count, and text only for the average
+        for (const v of x.rows.flat()) if (typeof v === 'number' || v instanceof FErr) vals.push([v]);
+        else if (typeof v === 'string' && base === 'AVERAGE') vals.push([0]);
+      } else for (const row of toMatrix(x)) for (const v of row) if (v !== null) vals.push([typeof v === 'string' ? 0 : typeof v === 'boolean' ? (v ? 1 : 0) : v]);
+    }
     return vals.length ? FUNCS.get(base)!.fn!([{ k: 'arr', rows: vals }], c) : base === 'AVERAGE' ? E.DIV0 : 0;
   });
 
@@ -231,13 +271,15 @@ for (const [name, exc] of [['PERCENTRANK', false], ['PERCENTRANK.INC', false], [
     if (s instanceof FErr) return s;
     if (x instanceof FErr) return x;
     if (sig instanceof FErr) return sig;
+    if (sig < 1) return E.NUM;
+    if (sig > 300) return E.DIV0;
     s.sort((p, q) => p - q);
     if (!s.length || x < s[0] || x > s[s.length - 1]) return E.NA;
     let i = 0;
     while (i < s.length - 1 && s[i + 1] <= x) i++;
     while (i > 0 && s[i - 1] === x) i--;
     const pos = s[i] === x ? i : i + (x - s[i]) / (s[i + 1] - s[i]);
-    return roundTo(exc ? (pos + 1) / (s.length + 1) : s.length === 1 ? 1 : pos / (s.length - 1), sig, 'down');
+    return roundTo(s.length === 1 ? 1 : exc ? (pos + 1) / (s.length + 1) : pos / (s.length - 1), Math.trunc(sig), 'down');
   });
 FUNCS.set('RANK.EQ', { ...FUNCS.get('RANK')!, name: 'RANK.EQ' });
 def('RANK.AVG', 2, 3, 'number, ref, [order]', 'Returns the rank of a number in a list, averaging ties.', (a, c) => {
@@ -249,10 +291,14 @@ def('RANK.AVG', 2, 3, 'number, ref, [order]', 'Returns the rank of a number in a
 });
 FUNCS.set('MODE.SNGL', { ...FUNCS.get('MODE')!, name: 'MODE.SNGL' });
 def('FREQUENCY', 2, 2, 'data_array, bins_array', 'Returns a frequency distribution as a vertical array.', (a, c) => {
-  const d = collectNums([a[0]], c);
-  const b = collectNums([a[1]], c);
-  if (d instanceof FErr) return d;
-  if (b instanceof FErr) return b;
+  if (a[0] instanceof FErr) return a[0];
+  if (a[1] instanceof FErr) return a[1];
+  if (a[0] === null || a[1] === null) return E.VALUE;
+  const bad = toMatrix(a[0]).flat().find((v) => v instanceof FErr);
+  if (bad) return bad;
+  const d = toMatrix(a[0]).flat().filter((v) => typeof v === 'number');
+  const b = toMatrix(a[1]).flat().filter((v) => typeof v === 'number');
+  if (!b.length) b.push(0);
   const order = b.map((v, i) => [v, i]).sort((x, y) => x[0] - y[0]);
   const out = new Array<number>(b.length + 1).fill(0);
   for (const x of d) out[order.find(([v]) => x <= v)?.[1] ?? b.length]++;
@@ -261,6 +307,7 @@ def('FREQUENCY', 2, 2, 'data_array, bins_array', 'Returns a frequency distributi
 
 /** Pairs of numbers from two equally sized ranges. */
 function pairs(x: Arg, y: Arg): { x: number[]; y: number[] } | FErr {
+  if (blank(x) || blank(y)) return E.VALUE;
   const a = toMatrix(x).flat();
   const b = toMatrix(y).flat();
   if (isRange(x) && isRange(y) ? (x.r2 - x.r1 + 1) * (x.c2 - x.c1 + 1) !== (y.r2 - y.r1 + 1) * (y.c2 - y.c1 + 1) : a.length !== b.length) return E.NA;
@@ -337,8 +384,8 @@ function phiInv(p: number): number {
   return parseFloat(((lo + hi) / 2).toPrecision(12));
 }
 for (const name of ['NORM.DIST', 'NORMDIST'])
-  defNum(name, 'x, mean, standard_dev, cumulative', 'Returns the normal distribution.', (x, m, s, cum) => (s <= 0 ? E.NUM : cum ? phi((x - m) / s) : Math.exp(-((x - m) ** 2) / (2 * s * s)) / (s * Math.sqrt(2 * Math.PI))), 4);
-defNum('NORM.S.DIST', 'z, cumulative', 'Returns the standard normal distribution.', (z, cum) => (cum ? phi(z) : Math.exp((-z * z) / 2) / Math.sqrt(2 * Math.PI)), 2);
+  defNum(name, 'x, mean, standard_dev, cumulative', 'Returns the normal distribution.', (x, m, s, cum) => (s <= 0 ? E.NUM : cum ? phi((x - m) / s) : Math.exp(-((x - m) ** 2) / (2 * s * s)) / (s * Math.sqrt(2 * Math.PI))), 4, 4, [], 3);
+defNum('NORM.S.DIST', 'z, cumulative', 'Returns the standard normal distribution.', (z, cum) => (cum ? phi(z) : Math.exp((-z * z) / 2) / Math.sqrt(2 * Math.PI)), 2, 2, [], 1);
 defNum('NORMSDIST', 'z', 'Returns the standard normal cumulative distribution.', phi);
 for (const name of ['NORM.INV', 'NORMINV']) defNum(name, 'probability, mean, standard_dev', 'Returns the inverse of the normal distribution.', (p, m, s) => (p <= 0 || p >= 1 || s <= 0 ? E.NUM : m + s * phiInv(p)), 3);
 for (const name of ['NORM.S.INV', 'NORMSINV']) defNum(name, 'probability', 'Returns the inverse of the standard normal distribution.', (p) => (p <= 0 || p >= 1 ? E.NUM : phiInv(p)));
@@ -351,54 +398,78 @@ for (const name of ['BINOM.DIST', 'BINOMDIST'])
     let t = 0;
     for (let i = cum ? 0 : k; i <= k; i++) t += (combin(n, i) as number) * p ** i * (1 - p) ** (n - i);
     return t;
-  }, 4);
+  }, 4, 4, [], 3);
 for (const name of ['POISSON.DIST', 'POISSON'])
   defNum(name, 'x, mean, cumulative', 'Returns the Poisson distribution.', (x, m, cum) => {
-    x = Math.trunc(x);
     if (x < 0 || m < 0) return E.NUM;
-    let term = Math.exp(-m);
-    let t = cum || x === 0 ? term : 0;
-    for (let i = 1; i <= x; i++) {
-      term *= m / i;
-      if (cum || i === x) t += term;
+    x = Math.trunc(x);
+    if (m < 700) {
+      let term = Math.exp(-m);
+      let t = cum || x === 0 ? term : 0;
+      for (let i = 1; i <= x && term > 0; i++) {
+        term *= m / i;
+        if (cum || i === x) t += term;
+      }
+      return t;
     }
-    return t;
-  }, 3);
+    // e^-m is too small for a number here, so work with logarithms, near the mean only
+    const at = (i: number) => Math.exp(i * Math.log(m) - m - lnFactorial(i));
+    if (!cum) return at(x);
+    const wide = 40 * Math.sqrt(m);
+    if (wide > 1e6) return phi((x + 0.5 - m) / Math.sqrt(m));
+    let t = 0;
+    for (let i = Math.max(0, Math.floor(m - wide)); i <= Math.min(x, m + wide); i++) t += at(i);
+    return Math.min(1, t);
+  }, 3, 3, [], 2);
 
 // ---------- finance ----------
 
 /** Future value of a payment stream; the base of the other loan functions. */
 const fv = (r: number, n: number, pmt: number, pv: number, due: number) => (r === 0 ? -(pv + pmt * n) : -(pv * (1 + r) ** n + (pmt * (1 + r * due) * ((1 + r) ** n - 1)) / r));
-const pmtOf = (r: number, n: number, pv: number, f: number, due: number) => (r === 0 ? -(pv + f) / n : (-(pv * (1 + r) ** n + f) * r) / ((1 + r * due) * ((1 + r) ** n - 1)));
+/** Payment for a loan; over endless periods only the interest is left. */
+const pmtOf = (r: number, n: number, pv: number, f: number, due: number): number | FErr => {
+  if (r === 0) return n === 0 ? E.NUM : -(pv + f) / n;
+  const g = (1 + r) ** n;
+  if (r <= -1 || g === 1 || g === 0) return E.NUM;
+  return (g === Infinity ? -pv * r : (-(pv * g + f) * r) / (g - 1)) / (1 + r * due);
+};
 const type = (t: number) => (t ? 1 : 0);
-defNum('PMT', 'rate, nper, pv, [fv], [type]', 'Returns the periodic payment for a loan.', (r, n, pv, f, t) => (n === 0 ? E.NUM : pmtOf(r, n, pv, f, type(t))), 3, 5);
-defNum('FV', 'rate, nper, pmt, [pv], [type]', 'Returns the future value of an investment.', (r, n, p, pv, t) => fv(r, n, p, pv, type(t)), 3, 5);
-defNum('PV', 'rate, nper, pmt, [fv], [type]', 'Returns the present value of an investment.', (r, n, p, f, t) => (r === 0 ? -(f + p * n) : -(f + (p * (1 + r * type(t)) * ((1 + r) ** n - 1)) / r) / (1 + r) ** n), 3, 5);
+const zeroGrowth = (r: number, n: number) => r !== 0 && (1 + r) ** n === 0; // the sums are divided by this
+defNum('PMT', 'rate, nper, pv, [fv], [type]', 'Returns the periodic payment for a loan.', (r, n, pv, f, t) => pmtOf(r, n, pv, f, type(t)), 3, 5);
+defNum('FV', 'rate, nper, pmt, [pv], [type]', 'Returns the future value of an investment.', (r, n, p, pv, t) => (r === -1 && n < 0 ? E.DIV0 : fv(r, n, p, pv, type(t))), 3, 5);
+defNum('PV', 'rate, nper, pmt, [fv], [type]', 'Returns the present value of an investment.', (r, n, p, f, t) => (r === -1 || zeroGrowth(r, n) ? E.DIV0 : r === 0 ? -(f + p * n) : -(f + (p * (1 + r * type(t)) * ((1 + r) ** n - 1)) / r) / (1 + r) ** n), 3, 5);
 defNum('NPER', 'rate, pmt, pv, [fv], [type]', 'Returns the number of periods for an investment.', (r, p, pv, f, t) => {
-  if (r === 0) return p === 0 ? E.NUM : -(pv + f) / p;
+  if (r === 0) return p === 0 ? E.DIV0 : -(pv + f) / p;
+  if (r <= -1) return E.NUM;
   const k = p * (1 + r * type(t));
   return Math.log((k - f * r) / (k + pv * r)) / Math.log(1 + r);
 }, 3, 5);
-const ipmt = (r: number, per: number, n: number, pv: number, f: number, t: number): number | FErr => {
-  if (per < 1 || per > n) return E.NUM;
-  const p = pmtOf(r, n, pv, f, t);
-  if (t && per === 1) return 0;
-  const i = fv(r, per - 1, p, pv, t) * r;
-  return t ? i / (1 + r) : i;
+/** Payment of one period, split into interest and principal. */
+const split = (r: number, per: number, n: number, pv: number, f: number, t: number): { i: number; p: number } | FErr => {
+  if (per < 1 || per >= n + 1) return E.NUM;
+  const pay = pmtOf(r, n, pv, f, t);
+  if (pay instanceof FErr) return pay;
+  if (r === 0 || (t && per === 1)) return { i: 0, p: pay };
+  const g = (1 + r) ** n;
+  const p = (-(pv + f) * r * (1 + r) ** (per - 1)) / (g - 1) / (1 + r * t);
+  return { i: pay - (Number.isFinite(g) ? p : 0), p: Number.isFinite(g) ? p : 0 };
 };
-defNum('IPMT', 'rate, per, nper, pv, [fv], [type]', 'Returns the interest payment for a period.', (r, per, n, pv, f, t) => ipmt(r, per, n, pv, f, type(t)), 4, 6);
+defNum('IPMT', 'rate, per, nper, pv, [fv], [type]', 'Returns the interest payment for a period.', (r, per, n, pv, f, t) => {
+  const s = split(r, per, n, pv, f, type(t));
+  return s instanceof FErr ? s : s.i;
+}, 4, 6);
 defNum('PPMT', 'rate, per, nper, pv, [fv], [type]', 'Returns the payment on the principal for a period.', (r, per, n, pv, f, t) => {
-  const i = ipmt(r, per, n, pv, f, type(t));
-  return i instanceof FErr ? i : pmtOf(r, n, pv, f, type(t)) - i;
+  const s = split(r, per, n, pv, f, type(t));
+  return s instanceof FErr ? s : s.p;
 }, 4, 6);
 for (const [name, principal] of [['CUMIPMT', false], ['CUMPRINC', true]] as [string, boolean][])
   defNum(name, 'rate, nper, pv, start_period, end_period, type', principal ? 'Returns the cumulative principal paid between two periods.' : 'Returns the cumulative interest paid between two periods.', (r, n, pv, s, e, t) => {
-    if (r <= 0 || n <= 0 || pv <= 0 || s < 1 || e < s || e > n || n > 100000) return E.NUM;
+    if (r <= 0 || n <= 0 || pv <= 0 || s < 1 || e < s || e > n || e - s > 1_000_000 || (t !== 0 && t !== 1)) return E.NUM;
     let sum = 0;
-    const p = pmtOf(r, n, pv, 0, type(t));
     for (let k = Math.ceil(s); k <= e; k++) {
-      const i = ipmt(r, k, n, pv, 0, type(t)) as number;
-      sum += principal ? p - i : i;
+      const x = split(r, k, n, pv, 0, t);
+      if (x instanceof FErr) return x;
+      sum += principal ? x.p : x.i;
     }
     return sum;
   }, 6);
@@ -434,9 +505,10 @@ def('NPV', 2, INF, 'rate, value1, [value2], ...', 'Returns the net present value
   const v = collectNums(a.slice(1), c);
   if (r instanceof FErr) return r;
   if (v instanceof FErr) return v;
-  return v.reduce((s, x, i) => s + x / (1 + r) ** (i + 1), 0);
+  return r === -1 ? E.DIV0 : v.reduce((s, x, i) => s + x / (1 + r) ** (i + 1), 0);
 });
 def('IRR', 1, 2, 'values, [guess]', 'Returns the internal rate of return for a series of cash flows.', (a, c) => {
+  if (a[0] === null) return E.VALUE;
   const v = collectNums([a[0]], c);
   const g = opt(a[1], c, 0.1);
   if (v instanceof FErr) return v;
@@ -447,8 +519,7 @@ def('IRR', 1, 2, 'values, [guess]', 'Returns the internal rate of return for a s
 function dated(a: Arg, b: Arg, c: Ctx): { v: number[]; t: number[] } | FErr {
   const v = collectNums([a], c);
   const d = collectNums([b], c);
-  if (v instanceof FErr) return v;
-  if (d instanceof FErr) return d;
+  if (v instanceof FErr || d instanceof FErr) return E.NUM;
   if (v.length !== d.length || !v.length || d.some((x) => x < d[0])) return E.NUM;
   return { v, t: d.map((x) => (Math.floor(x) - Math.floor(d[0])) / 365) };
 }
@@ -457,29 +528,26 @@ def('XNPV', 3, 3, 'rate, values, dates', 'Returns the net present value for cash
   const s = dated(a[1], a[2], c);
   if (r instanceof FErr) return r;
   if (s instanceof FErr) return s;
-  return r <= -1 ? E.NUM : s.v.reduce((t, x, i) => t + x / (1 + r) ** s.t[i], 0);
+  return r <= 0 ? E.NUM : s.v.reduce((t, x, i) => t + x / (1 + r) ** s.t[i], 0);
 });
 def('XIRR', 2, 3, 'values, dates, [guess]', 'Returns the internal rate of return for cash flows on given dates.', (a, c) => {
   const s = dated(a[0], a[1], c);
   const g = opt(a[2], c, 0.1);
   if (s instanceof FErr) return s;
   if (g instanceof FErr) return g;
+  if (s.v.length < 2) return E.NA;
   if (!s.v.some((x) => x > 0) || !s.v.some((x) => x < 0)) return E.NUM;
   return solve((r) => s.v.reduce((t, x, i) => t + x / (1 + r) ** s.t[i], 0), g);
 });
 defNum('EFFECT', 'nominal_rate, npery', 'Returns the effective annual interest rate.', (r, n) => (r <= 0 || n < 1 ? E.NUM : (1 + r / Math.trunc(n)) ** Math.trunc(n) - 1), 2);
 defNum('NOMINAL', 'effect_rate, npery', 'Returns the annual nominal interest rate.', (r, n) => (r <= 0 || n < 1 ? E.NUM : Math.trunc(n) * ((1 + r) ** (1 / Math.trunc(n)) - 1)), 2);
 defNum('SLN', 'cost, salvage, life', 'Returns the straight-line depreciation of an asset for one period.', (cost, s, life) => (life === 0 ? E.DIV0 : (cost - s) / life), 3);
-defNum('SYD', 'cost, salvage, life, per', "Returns the sum-of-years' digits depreciation of an asset.", (cost, s, life, per) => (life <= 0 || per < 1 || per > life ? E.NUM : ((cost - s) * (life - per + 1) * 2) / (life * (life + 1))), 4);
+defNum('SYD', 'cost, salvage, life, per', "Returns the sum-of-years' digits depreciation of an asset.", (cost, s, life, per) => (life <= 0 || s < 0 || per < 1 || per > life ? E.NUM : ((cost - s) * (life - per + 1) * 2) / (life * (life + 1))), 4);
 defNum('DDB', 'cost, salvage, life, period, [factor]', 'Returns double-declining balance depreciation.', (cost, s, life, per, k) => {
-  if (cost < 0 || s < 0 || life <= 0 || per < 1 || per > life || k <= 0 || life > 100000) return E.NUM;
-  let book = cost;
-  let d = 0;
-  for (let i = 1; i <= per; i++) {
-    d = Math.max(0, Math.min((book * k) / life, book - s));
-    book -= d;
-  }
-  return d;
+  if (cost < 0 || s < 0 || life <= 0 || per < 1 || per > life || k <= 0) return E.NUM;
+  const q = 1 - Math.min(1, k / life);
+  const before = q === 0 ? (per === 1 ? cost : 0) : cost * q ** (per - 1);
+  return Math.max(0, before - Math.max(s, cost * q ** per));
 }, 4, 5, [0, 0, 0, 0, 2]);
 
 // ---------- text ----------
@@ -496,13 +564,15 @@ def('UNICODE', 1, 1, 'text', 'Returns the Unicode number of the first character.
 for (const [name, dollar] of [['FIXED', false], ['DOLLAR', true]] as [string, boolean][])
   def(name, 1, dollar ? 2 : 3, dollar ? 'number, [decimals]' : 'number, [decimals], [no_commas]', dollar ? 'Converts a number to text in currency format.' : 'Formats a number as text with a fixed number of decimals.', (a, c) => {
     const x = num(a[0], c);
-    const d = opt(a[1], c, 2);
+    const d = dollar && a[1] === null ? 0 : opt(a[1], c, 2);
     if (x instanceof FErr) return x;
     if (d instanceof FErr) return d;
     if (d > 127) return E.VALUE;
-    const plain = !dollar && a[2] !== undefined && toBool(sv(a[2], c)) === true;
-    const r = roundTo(Math.abs(x), Math.trunc(d), 'near');
-    const [i, f] = r.toFixed(Math.min(100, Math.max(0, Math.trunc(d)))).split('.');
+    const plain = dollar ? false : flag(a[2], c);
+    if (plain instanceof FErr) return plain;
+    const k = Math.trunc(d);
+    const r = k < 0 ? roundTo(Math.abs(x), k, 'near') : Number(fixedDigits(x, k));
+    const [i, f] = fixedDigits(r, Math.max(0, k)).split('.');
     const t = (dollar ? '$' : '') + (plain ? i : i.replace(/\B(?=(\d{3})+$)/g, ',')) + (f ? '.' + f : '');
     return x < 0 && r !== 0 ? (dollar ? `(${t})` : '-' + t) : t;
   });
@@ -516,15 +586,18 @@ for (const [name, before] of [['TEXTBEFORE', true], ['TEXTAFTER', false]] as [st
     if (inst instanceof FErr) return inst;
     if (ci instanceof FErr) return ci;
     if (end instanceof FErr) return end;
-    if (inst === 0) return E.VALUE;
     const ds = delims(a[1]);
     if (ds instanceof FErr) return ds;
-    const hits = findDelims(s, ds, !!ci);
+    const k = Math.trunc(inst);
+    if (k === 0 || ![0, 1].includes(Math.trunc(ci)) || ![0, 1].includes(Math.trunc(end))) return E.VALUE;
+    if (ds.every((x) => x === '')) return before === k > 0 ? '' : s; // nothing is found right at the end
+    if (Math.abs(k) - 1 + Math.min(...ds.map((x) => x.length)) > s.length) return E.VALUE; // it cannot be there that often
+    const hits = findDelims(s, ds, Math.trunc(ci) === 1);
     if (end) {
       if (inst > 0) hits.push([s.length, s.length]);
       else hits.unshift([0, 0]);
     }
-    const h = inst > 0 ? hits[Math.trunc(inst) - 1] : hits[hits.length + Math.trunc(inst)];
+    const h = k > 0 ? hits[k - 1] : hits[hits.length + k];
     if (!h) return a[5] === undefined ? E.NA : a[5];
     return before ? s.slice(0, h[0]) : s.slice(h[1]);
   });
@@ -551,8 +624,12 @@ def('TEXTSPLIT', 2, 6, 'text, col_delimiter, [row_delimiter], [ignore_empty], [m
   const rd = a[2] === undefined || a[2] === null ? [] : delims(a[2]);
   if (cd instanceof FErr) return cd;
   if (rd instanceof FErr) return rd;
-  const skip = a[3] !== undefined && toBool(sv(a[3], c)) === true;
-  const ci = opt(a[4], c, 0) === 1;
+  const skip = flag(a[3], c);
+  const mode = opt(a[4], c, 0);
+  if (skip instanceof FErr) return skip;
+  if (mode instanceof FErr) return mode;
+  if (s === '' || cd.includes('') || rd.includes('') || ![0, 1].includes(Math.trunc(mode))) return E.VALUE;
+  const ci = Math.trunc(mode) === 1;
   const pad: Value = a[5] === undefined ? E.NA : sv(a[5], c);
   const cut = (t: string, ds: string[]) => {
     if (!ds.length) return [t];
@@ -574,20 +651,26 @@ def('TEXTSPLIT', 2, 6, 'text, col_delimiter, [row_delimiter], [ignore_empty], [m
 
 function holidaySet(a: Arg | undefined, c: Ctx): Set<number> | FErr {
   if (a === undefined || a === null) return new Set();
-  const n = collectNums([a], c);
-  return n instanceof FErr ? n : new Set(n.map(Math.floor));
+  const out = new Set<number>();
+  for (const v of toMatrix(a).flat()) {
+    if (v === null) continue;
+    const n = typeof v === 'boolean' ? E.VALUE : dateArg(v, c);
+    if (n instanceof FErr) return n;
+    out.add(Math.floor(n));
+  }
+  return out;
 }
 /** Which weekdays (0 = Sunday) are days off: code 1-7, 11-17 or "0000011" (Monday first). */
 function weekend(a: Arg | undefined, c: Ctx): boolean[] | FErr {
   const off = new Array<boolean>(7).fill(false);
-  const v = a === undefined ? null : sv(a, c);
+  const v = a === undefined || a === null ? 1 : sv(a, c);
   if (v instanceof FErr) return v;
   if (typeof v === 'string') {
-    if (!/^[01]{7}$/.test(v) || v === '1111111') return E.VALUE;
+    if (!/^[01]{7}$/.test(v)) return E.VALUE;
     for (let i = 0; i < 7; i++) off[(i + 1) % 7] = v[i] === '1';
     return off;
   }
-  const k = v === null ? 1 : Number(v);
+  const k = Math.trunc(Number(v));
   if (k >= 1 && k <= 7) off[(k + 5) % 7] = off[(k + 6) % 7] = true;
   else if (k >= 11 && k <= 17) off[k - 11] = true;
   else return E.NUM;
@@ -616,13 +699,14 @@ function workday(s: Arg, days: Arg, we: boolean[] | FErr, hol: Set<number> | FEr
   if (n instanceof FErr) return n;
   if (we instanceof FErr) return we;
   if (hol instanceof FErr) return hol;
-  let left = Math.min(Math.abs(Math.trunc(n)), 3_000_000);
+  if (!we.includes(false)) return E.VALUE;
+  let left = Math.min(Math.abs(Math.floor(n)), 3_000_000);
   const step = n < 0 ? -1 : 1;
   let d = Math.floor(a);
   while (left > 0) {
     d += step;
     if (!we[weekdayOf(d)] && !hol.has(d)) left--;
-    if (d < 0) return E.NUM;
+    if (d < 0 || d > LAST_DATE) return E.NUM;
   }
   return d;
 }
@@ -640,19 +724,21 @@ def('ISOWEEKNUM', 1, 1, 'date', 'Returns the ISO week number of the year for a d
 });
 def('WEEKNUM', 1, 2, 'serial_number, [return_type]', 'Returns the week number of a date in the year.', (a, c) => {
   const n = dateArg(a[0], c);
-  const t = opt(a[1], c, 1);
+  const k = opt(a[1], c, 1);
   if (n instanceof FErr) return n;
-  if (t instanceof FErr) return t;
+  if (k instanceof FErr) return k;
+  const t = Math.trunc(k);
   if (t === 21) return isoWeek(n);
   const first = t === 1 ? 0 : t === 2 ? 1 : t >= 11 && t <= 17 ? (t - 10) % 7 : -1; // weekday that starts a week
   if (first < 0) return E.NUM;
   const jan1 = ymdToSerial(serialToYmd(n).y, 1, 1);
   return Math.floor((Math.floor(n) - jan1 + ((weekdayOf(jan1) - first + 7) % 7)) / 7) + 1;
 });
+const outside = (d: number) => d < 0 || d >= LAST_DATE + 1;
 function days360(a: number, b: number, eu: boolean): number {
   const s = serialToYmd(a);
   const e = serialToYmd(b);
-  const lastFeb = (x: typeof s) => x.m === 2 && x.d === new Date(Date.UTC(x.y, 2, 0)).getUTCDate();
+  const lastFeb = (x: typeof s) => x.m === 2 && x.d === (x.y === 1900 ? 29 : new Date(Date.UTC(x.y, 2, 0)).getUTCDate());
   if (eu) {
     s.d = Math.min(s.d, 30);
     e.d = Math.min(e.d, 30);
@@ -666,8 +752,10 @@ function days360(a: number, b: number, eu: boolean): number {
   }
   return (e.y - s.y) * 360 + (e.m - s.m) * 30 + e.d - s.d;
 }
-defNum('DAYS360', 'start_date, end_date, [method]', 'Returns the number of days between two dates based on a 360-day year.', (a, b, m) => days360(a, b, !!m), 2, 3);
+defNum('DAYS360', 'start_date, end_date, [method]', 'Returns the number of days between two dates based on a 360-day year.', (a, b, m) => (outside(a) || outside(b) ? E.NUM : days360(a, b, !!m)), 2, 3, [], 2);
 defNum('YEARFRAC', 'start_date, end_date, [basis]', 'Returns the fraction of the year between two dates.', (a, b, basis) => {
+  if (outside(a) || outside(b)) return E.NUM;
+  basis = Math.trunc(basis);
   a = Math.floor(a);
   b = Math.floor(b);
   if (a > b) [a, b] = [b, a];
@@ -690,7 +778,7 @@ defNum('YEARFRAC', 'start_date, end_date, [basis]', 'Returns the fraction of the
     }
     return (b - a) / (leap ? 366 : 365);
   }
-  return (b - a) / ((ymdToSerial(y2 + 1, 1, 1) - ymdToSerial(y1, 1, 1)) / (y2 - y1 + 1));
+  return (b - a) / ((ymdToSerial(y2 + 1, 1, 1) - ymdToSerial(y1, 1, 1) - (y1 === 1900 ? 1 : 0)) / (y2 - y1 + 1));
 }, 2, 3);
 
 // ---------- information & references ----------
@@ -708,35 +796,44 @@ def('TYPE', 1, 1, 'value', 'Returns a number indicating the data type of a value
 lazy('ISREF', 1, 1, 'value', 'Returns TRUE if the value is a reference.', (a, _c, ev) => isRange(ev(a[0])));
 lazy('ISFORMULA', 1, 1, 'reference', 'Returns TRUE if the cell contains a formula.', (a, _c, ev) => {
   const r = ev(a[0]);
-  return isRange(r) ? formulaAt(r) !== undefined : E.VALUE;
+  return isRange(r) ? eachCell(r, (f) => f !== undefined) : r instanceof FErr ? r : E.VALUE;
 });
 lazy('FORMULATEXT', 1, 1, 'reference', 'Returns a formula as text.', (a, _c, ev) => {
   const r = ev(a[0]);
-  const f = isRange(r) ? formulaAt(r) : undefined;
-  return f === undefined ? E.NA : '=' + f;
+  return isRange(r) ? eachCell(r, (f) => (f === undefined ? E.NA : '=' + f)) : r instanceof FErr ? r : E.NA;
 });
-function formulaAt(r: Extract<Arg, { k: 'rng' }>): string | undefined {
-  return (r.sheet.cells.get(r.r1 * MAX_COLS + r.c1) as { f?: string } | undefined)?.f;
+/** The formula of a cell, or an array with one answer per cell. */
+function eachCell(r: RangeVal, f: (formula: string | undefined) => Value): Arg {
+  const rows = r.r2 - r.r1 + 1;
+  const cols = r.c2 - r.c1 + 1;
+  const at = (i: number, j: number) => f((r.sheet.cells.get((r.r1 + i) * MAX_COLS + r.c1 + j) as { f?: string } | undefined)?.f);
+  if (rows * cols === 1 || rows * cols > 1_000_000) return at(0, 0);
+  return arr(Array.from({ length: rows }, (_, i) => Array.from({ length: cols }, (_x, j) => at(i, j))));
 }
 def('ADDRESS', 2, 5, 'row_num, column_num, [abs_num], [a1], [sheet_text]', 'Returns a cell address as text.', (a, c) => {
   const n = nums([a[0], a[1], a[2]], c, [0, 0, 1]);
   if (n instanceof FErr) return n;
   const [r, k, abs] = n.map(Math.trunc);
   if (r < 1 || k < 1 || r > MAX_ROWS || k > MAX_COLS || abs < 1 || abs > 4) return E.VALUE;
-  const useA1 = a[3] === undefined || a[3] === null || toBool(sv(a[3], c)) !== false;
+  const useA1 = a[3] === null ? true : flag(a[3], c, true);
+  if (useA1 instanceof FErr) return useA1;
   const sheet = a[4] === undefined ? '' : str(a[4], c);
   if (sheet instanceof FErr) return sheet;
   const absR = abs === 1 || abs === 2;
   const absC = abs === 1 || abs === 3;
-  return (sheet ? quoteSheet(sheet) + '!' : '') + (useA1 ? a1(r - 1, k - 1, absR, absC) : `R${absR ? r : `[${r}]`}C${absC ? k : `[${k}]`}`);
+  const book = /^\[[^\]]*\](.+)$/.exec(sheet); // [Book.xlsx]Sheet1
+  const quoted = book ? (quoteSheet(book[1]) === book[1] && !/[\s']/.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`) : quoteSheet(sheet);
+  return (a[4] === undefined || a[4] === null ? '' : (sheet && quoted) + '!') + (useA1 ? a1(r - 1, k - 1, absR, absC) : `R${absR ? r : `[${r}]`}C${absC ? k : `[${k}]`}`);
 });
 def('INDIRECT', 1, 2, 'ref_text, [a1]', 'Returns the reference specified by a text string.', (a, c) => {
   const s = str(a[0], c);
   if (s instanceof FErr) return s;
-  if (a[1] !== undefined && toBool(sv(a[1], c)) === false) return E.REF; // R1C1 text is not supported
+  const useA1 = a[1] === null ? false : flag(a[1], c, true);
+  if (useA1 instanceof FErr) return useA1;
+  if (!useA1) return r1c1(s, c) ?? E.REF;
   try {
     const n = parseFormula(s);
-    if (n.k !== 'ref' && n.k !== 'range' && n.k !== 'name') return E.REF;
+    if (n.k !== 'ref' && n.k !== 'range' && n.k !== 'name' && n.k !== 'sref') return E.REF;
     const r = evalArg(n, { ...c, vars: undefined });
     return isRange(r) ? r : E.REF;
   } catch (e) {
@@ -744,6 +841,25 @@ def('INDIRECT', 1, 2, 'ref_text, [a1]', 'Returns the reference specified by a te
     throw e;
   }
 }, { volatile: true });
+/** R1C1 text: R2C3, R[1]C[-2], RC1, R1C1:R3C2, C1 (a column), R2 (a row), with or without Sheet!. */
+function r1c1(text: string, c: Ctx): RangeVal | null {
+  const bang = text.lastIndexOf('!');
+  const name = text.slice(0, Math.max(0, bang)).replace(/^'([\s\S]*)'$/, '$1').replace(/''/g, "'");
+  const sheet = bang < 0 ? c.sheet : c.wb.sheetByName(name);
+  if (!sheet) return null;
+  const ends = text.slice(bang + 1).trim().split(':').map((t) => {
+    const m = /^(?:R(\[-?\d+\]|\d*))?(?:C(\[-?\d+\]|\d*))?$/i.exec(t);
+    if (!m || !t) return null;
+    const at = (x: string | undefined, here: number) => (x === undefined ? null : x === '' ? here : x[0] === '[' ? here + Number(x.slice(1, -1)) : Number(x) - 1);
+    const r = at(m[1], c.row);
+    const k = at(m[2], c.col);
+    return { r1: r ?? 0, r2: r ?? MAX_ROWS - 1, c1: k ?? 0, c2: k ?? MAX_COLS - 1 };
+  });
+  const [x, y = x] = ends;
+  if (!x || !y || ends.length > 2) return null;
+  const out: RangeVal = { k: 'rng', sheet, r1: Math.min(x.r1, y.r1), c1: Math.min(x.c1, y.c1), r2: Math.max(x.r2, y.r2), c2: Math.max(x.c2, y.c2) };
+  return out.r1 < 0 || out.c1 < 0 || out.r2 >= MAX_ROWS || out.c2 >= MAX_COLS ? null : out;
+}
 def('OFFSET', 3, 5, 'reference, rows, cols, [height], [width]', 'Returns a reference offset from a given reference.', (a, c) => {
   const r = a[0];
   if (!isRange(r)) return E.VALUE;
@@ -757,7 +873,10 @@ def('OFFSET', 3, 5, 'reference, rows, cols, [height], [width]', 'Returns a refer
   const c2 = c1 + Math.abs(w) - 1;
   return r1 < 0 || c1 < 0 || r2 >= MAX_ROWS || c2 >= MAX_COLS ? E.REF : { k: 'rng', sheet: r.sheet, r1, c1, r2, c2 };
 }, { volatile: true });
-def('HYPERLINK', 1, 2, 'link_location, [friendly_name]', 'Creates a link. Ctrl+click (or click) the cell to open it.', (a, c) => (a[1] === undefined ? str(a[0], c) : sv(a[1], c)));
+def('HYPERLINK', 1, 2, 'link_location, [friendly_name]', 'Creates a link. Ctrl+click (or click) the cell to open it.', (a, c) => {
+  const link = str(a[0], c);
+  return link instanceof FErr || a[1] === undefined ? link : sv(a[1], c);
+});
 def('SINGLE', 1, 1, 'value', 'The one value of a range that lies in the row or column of the formula (written @).', (a, c) => sv(a[0], c));
 def('ANCHORARRAY', 1, 1, 'reference', 'Everything spilled from a cell (written A1#).', (a, c) => {
   const r = a[0];
@@ -765,7 +884,7 @@ def('ANCHORARRAY', 1, 1, 'reference', 'Everything spilled from a cell (written A
   const sp = c.wb.spillSize?.(r.sheet, r.r1, r.c1);
   return sp ? { k: 'rng', sheet: r.sheet, r1: r.r1, c1: r.c1, r2: r.r1 + sp.rows - 1, c2: r.c1 + sp.cols - 1 } : E.REF;
 });
-def('SHEETS', 0, 0, '', 'Returns the number of sheets.', (_a, c) => (c.wb as unknown as { sheets?: unknown[] }).sheets?.length ?? 1);
+def('SHEETS', 0, 0, '', 'Returns the number of sheets.', (_a, c) => (c.wb as unknown as { sheets?: unknown[] }).sheets?.length ?? 1, { volatile: true }); // adding a sheet changes no cell
 lazy('LET', 3, INF, 'name1, value1, calculation_or_name2, ...', 'Gives names to results so a formula can reuse them.', (a, c) => {
   if (a.length % 2 === 0) return E.VALUE;
   const vars = new Map(c.vars);
@@ -785,7 +904,8 @@ def('SEQUENCE', 1, 4, 'rows, [columns], [start], [step]', 'Generates a list of s
   const n = nums([a[0], a[1], a[2], a[3]], c, [1, 1, 1, 1]);
   if (n instanceof FErr) return n;
   const [r, k] = [Math.trunc(n[0]), Math.trunc(n[1])];
-  if (r < 1 || k < 1) return E.CALC;
+  if (r < 0 || k < 0 || r > MAX_ROWS || k > MAX_COLS) return E.VALUE;
+  if (!r || !k) return E.CALC;
   if (r * k > 1_000_000) return E.NUM;
   return arr(Array.from({ length: r }, (_, i) => Array.from({ length: k }, (_, j) => n[2] + n[3] * (i * k + j))));
 }, DYN);
@@ -799,14 +919,15 @@ def('RANDARRAY', 0, 5, '[rows], [columns], [min], [max], [whole_number]', 'Retur
   return arr(Array.from({ length: Math.trunc(r) }, () => Array.from({ length: Math.trunc(k) }, one)));
 }, { array: true, volatile: true });
 def('TRANSPOSE', 1, 1, 'array', 'Turns rows into columns and columns into rows.', (a) => {
-  const m = toMatrix(a[0]);
+  const m = sized(a[0]);
   return arr(m[0].map((_, j) => m.map((row) => row[j])));
 }, DYN);
 def('FILTER', 2, 3, 'array, include, [if_empty]', 'Filters a range based on criteria you define.', (a, c) => {
-  const m = toMatrix(a[0]);
-  const inc = toMatrix(a[1]);
+  const m = sized(a[0]);
+  const inc = sized(a[1]);
   const flag = (v: Value | undefined) => toBool(v ?? null);
-  const byRow = inc[0].length === 1 && (inc.length >= m.length || m.length === 1);
+  const long = (x: Arg, v: Value[][]) => (isRange(x) ? x.r2 - x.r1 + 1 : v.length); // whole columns are cut at the data
+  const byRow = inc[0].length === 1 && (long(a[1], inc) === long(a[0], m) || (isRange(a[0]) && long(a[0], m) === MAX_ROWS && inc.length >= m.length));
   const byCol = !byRow && inc.length === 1 && inc[0].length === m[0].length;
   if (!byRow && !byCol) return E.VALUE;
   const keep: boolean[] = [];
@@ -828,12 +949,14 @@ function orderOf(a: Value, b: Value, dir: number): number {
   return compareValues(a, b) * dir;
 }
 def('SORT', 1, 4, 'array, [sort_index], [sort_order], [by_col]', 'Sorts the contents of a range or array.', (a, c) => {
-  const byCol = a[3] !== undefined && toBool(sv(a[3], c)) === true;
-  const m = byCol ? flip(toMatrix(a[0])) : toMatrix(a[0]);
-  const idx = a[1] === undefined || a[1] === null ? [1] : collectNums([a[1]], c);
-  const ord = a[2] === undefined || a[2] === null ? [1] : collectNums([a[2]], c);
+  const byCol = flag(a[3], c);
+  if (byCol instanceof FErr) return byCol;
+  const m = byCol ? flip(sized(a[0])) : sized(a[0]);
+  const idx = a[1] === undefined || a[1] === null ? [1] : plainNums([a[1]], c, true);
+  const given = a[2] === undefined || a[2] === null ? [1] : plainNums([a[2]], c, true);
   if (idx instanceof FErr) return idx;
-  if (ord instanceof FErr) return ord;
+  if (given instanceof FErr) return given;
+  const ord = given.map(Math.floor);
   if (idx.some((i) => i < 1 || i > m[0].length) || ord.some((o) => o !== 1 && o !== -1)) return E.VALUE;
   const out = m.slice().sort((x, y) => {
     for (let k = 0; k < idx.length; k++) {
@@ -845,12 +968,15 @@ def('SORT', 1, 4, 'array, [sort_index], [sort_order], [by_col]', 'Sorts the cont
   return arr(byCol ? flip(out) : out);
 }, DYN);
 def('SORTBY', 2, INF, 'array, by_array1, [sort_order1], ...', 'Sorts a range based on the values in another range.', (a, c) => {
-  const m = toMatrix(a[0]);
+  const m = sized(a[0]);
   const keys: { v: Value[]; dir: number }[] = [];
   for (let i = 1; i < a.length; i += 2) {
-    const v = toMatrix(a[i]).flat();
-    const o = opt(a[i + 1], c, 1);
-    if (o instanceof FErr) return o;
+    if (a[i] instanceof FErr) return a[i];
+    const v = sized(a[i]).flat();
+    const given = opt(a[i + 1], c, 1);
+    if (given instanceof FErr) return given;
+    const o = Math.floor(given);
+    if (v.length === 1) continue; // one value for every row sorts nothing
     if (o !== 1 && o !== -1) return E.VALUE;
     keys.push({ v, dir: o });
   }
@@ -868,9 +994,11 @@ def('SORTBY', 2, INF, 'array, by_array1, [sort_order1], ...', 'Sorts a range bas
   return arr(across ? flip(out) : out);
 }, DYN);
 def('UNIQUE', 1, 3, 'array, [by_col], [exactly_once]', 'Returns the unique values from a range or array.', (a, c) => {
-  const byCol = a[1] !== undefined && toBool(sv(a[1], c)) === true;
-  const once = a[2] !== undefined && toBool(sv(a[2], c)) === true;
-  const m = byCol ? flip(toMatrix(a[0])) : toMatrix(a[0]);
+  const byCol = flag(a[1], c);
+  const once = flag(a[2], c);
+  if (byCol instanceof FErr) return byCol;
+  if (once instanceof FErr) return once;
+  const m = byCol ? flip(sized(a[0])) : sized(a[0]);
   const seen = new Map<string, { row: Value[]; n: number }>();
   for (const row of m) {
     const k = JSON.stringify(row.map((v) => (v instanceof FErr ? ['e', v.code] : typeof v === 'string' ? v.toLowerCase() : v)));
@@ -886,14 +1014,15 @@ for (const [name, take] of [['TAKE', true], ['DROP', false]] as [string, boolean
     const n = nums([a[1], a[2]], c, take ? [Infinity, Infinity] : [0, 0]);
     if (n instanceof FErr) return n;
     const cut = <T>(l: T[], k: number): T[] => (take ? (k >= 0 ? l.slice(0, k) : l.slice(Math.max(0, l.length + k))) : k >= 0 ? l.slice(k) : l.slice(0, Math.max(0, l.length + k)));
-    const rows = cut(toMatrix(a[0]), Number.isFinite(n[0]) ? Math.trunc(n[0]) : n[0]);
+    const rows = cut(sized(a[0]), Number.isFinite(n[0]) ? Math.trunc(n[0]) : n[0]);
     return arr(rows.map((r) => cut(r, Number.isFinite(n[1]) ? Math.trunc(n[1]) : n[1])));
   }, DYN);
 for (const [name, rowsWise] of [['CHOOSEROWS', true], ['CHOOSECOLS', false]] as [string, boolean][])
   def(name, 2, INF, `array, ${rowsWise ? 'row' : 'col'}_num1, ...`, `Returns the chosen ${rowsWise ? 'rows' : 'columns'} of an array.`, (a, c) => {
-    const m = rowsWise ? toMatrix(a[0]) : flip(toMatrix(a[0]));
-    const n = collectNums(a.slice(1), c);
+    const m = rowsWise ? sized(a[0]) : flip(sized(a[0]));
+    const n = plainNums(a.slice(1), c, true);
     if (n instanceof FErr) return n;
+    if (n.length * m[0].length > MAX_BUILT) return E.NUM;
     const out: Value[][] = [];
     for (const k of n.map(Math.trunc)) {
       const row = m[k > 0 ? k - 1 : m.length + k];
@@ -904,19 +1033,80 @@ for (const [name, rowsWise] of [['CHOOSEROWS', true], ['CHOOSECOLS', false]] as 
   }, DYN);
 for (const [name, down] of [['VSTACK', true], ['HSTACK', false]] as [string, boolean][])
   def(name, 1, INF, 'array1, [array2], ...', down ? 'Stacks arrays on top of each other.' : 'Puts arrays side by side.', (a) => {
-    const ms = a.map((x) => (down ? toMatrix(x) : flip(toMatrix(x))));
-    const w = Math.max(...ms.map((m) => m[0].length));
+    const ms = a.map((x) => (down ? sized(x) : flip(sized(x))));
+    const w = ms.reduce((n, m) => Math.max(n, m[0].length), 0);
+    if (w * ms.reduce((n, m) => n + m.length, 0) > MAX_BUILT) return E.NUM; // a whole column on top of a whole row
     const out = ms.flatMap((m) => m.map((row) => Array.from({ length: w }, (_, i) => (i < row.length ? row[i] : E.NA) as Value)));
     return arr(down ? out : flip(out));
   }, DYN);
 for (const name of ['TOCOL', 'TOROW'])
   def(name, 1, 3, 'array, [ignore], [scan_by_column]', `Returns an array as one ${name === 'TOCOL' ? 'column' : 'row'}.`, (a, c) => {
-    const ig = opt(a[1], c, 0);
-    if (ig instanceof FErr) return ig;
-    const m = a[2] !== undefined && toBool(sv(a[2], c)) === true ? flip(toMatrix(a[0])) : toMatrix(a[0]);
+    const given = opt(a[1], c, 0);
+    const byCol = flag(a[2], c);
+    if (given instanceof FErr) return given;
+    if (byCol instanceof FErr) return byCol;
+    const ig = Math.trunc(given);
+    if (ig < 0 || ig > 3) return E.VALUE;
+    const m = byCol ? flip(sized(a[0])) : sized(a[0]);
     const list = m.flat().filter((v) => !((ig === 1 || ig === 3) && v === null) && !((ig === 2 || ig === 3) && v instanceof FErr));
     return arr(name === 'TOCOL' ? list.map((v) => [v]) : list.length ? [list] : []);
   }, DYN);
+
+// An error or nothing at all in place of an array is the answer itself
+for (const n of ['FILTER', 'SORT', 'SORTBY', 'UNIQUE', 'TAKE', 'DROP', 'CHOOSEROWS', 'CHOOSECOLS', 'TOCOL', 'TOROW', 'VSTACK', 'HSTACK']) {
+  const d = FUNCS.get(n)!;
+  const fn = d.fn!;
+  const arrays = n.endsWith('STACK') ? Infinity : 1;
+  d.fn = (a, c) => {
+    const bad = a.slice(0, arrays).find((x) => x === null || (arrays === 1 && x instanceof FErr));
+    return bad === undefined ? fn(a, c) : bad ?? E.VALUE;
+  };
+}
+
+// A text longer than a cell can hold
+for (const [n, answer] of [['SUBSTITUTE', E.VALUE], ['REPLACE', E.VALUE], ['CONCAT', E.CALC], ['TEXTJOIN', E.CALC], ['CONCATENATE', null]] as [string, FErr | null][]) {
+  const d = FUNCS.get(n)!;
+  const fn = d.fn!;
+  d.fn = (a, c) => {
+    const t = fn(a, c);
+    return typeof t === 'string' && t.length > 32767 ? answer ?? t.slice(0, 32767) : t;
+  };
+}
+
+// ---------- functions of the old Analysis ToolPak ----------
+
+/** These take no TRUE/FALSE, no skipped argument and no range of several cells where one value is meant. */
+function strict(name: string, free: number[] = []) {
+  const d = FUNCS.get(name)!;
+  const fn = d.fn!;
+  d.fn = (a, c) => {
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i];
+      if (x === null) {
+        if (i < d.min) return E.NA;
+        continue; // optional ones take their default
+      }
+      if (x instanceof FErr) return x;
+      if (free.includes(i) && (isArr(x) || (isRange(x) && !(x.r1 === x.r2 && x.c1 === x.c2)))) continue;
+      if (isRange(x) && !(x.r1 === x.r2 && x.c1 === x.c2)) return E.VALUE;
+      const v = sv(x, c);
+      if (typeof v === 'boolean' && !(i === 2 && name.endsWith('.INTL'))) return E.VALUE;
+      if (free.includes(i) && !(v instanceof FErr) && num(v, c) instanceof FErr && !name.endsWith('.INTL')) return E.VALUE;
+    }
+    return fn(a, c);
+  };
+}
+for (const n of 'EDATE EOMONTH WEEKNUM YEARFRAC MROUND QUOTIENT CUMIPMT CUMPRINC EFFECT NOMINAL ISEVEN ISODD'.split(' ')) strict(n);
+for (const n of ['NETWORKDAYS', 'WORKDAY']) strict(n, [2]);
+for (const n of ['NETWORKDAYS.INTL', 'WORKDAY.INTL']) strict(n, [3]);
+for (const [n, free] of [['XNPV', [1, 2]], ['XIRR', [0, 1]]] as [string, number[]][]) strict(n, free);
+for (const n of ['GCD', 'LCM']) {
+  const fn = FUNCS.get(n)!.fn!;
+  FUNCS.get(n)!.fn = (a, c) => {
+    const given = a.filter((x) => !blank(x)); // an empty cell is left out, a range of them counts as 0
+    return a[0] === null ? E.NA : given.length ? fn(given, c) : E.VALUE;
+  };
+}
 
 // ---------- which arguments run once per element ----------
 
@@ -925,13 +1115,16 @@ NOT ISNUMBER ISTEXT ISNONTEXT ISLOGICAL ISBLANK ISERROR ISERR ISNA ISEVEN ISODD 
 CHAR CODE VALUE FIND SEARCH SUBSTITUTE REPLACE TEXT NUMBERVALUE DATE TIME YEAR MONTH DAY HOUR MINUTE SECOND WEEKDAY DATEVALUE TIMEVALUE DAYS
 EDATE EOMONTH DATEDIF ASIN ACOS SINH COSH TANH ATAN2 QUOTIENT EVEN ODD MROUND CEILING.MATH FLOOR.MATH FACT COMBIN PERMUT UNICHAR UNICODE
 FIXED DOLLAR ISOWEEKNUM WEEKNUM DAYS360 YEARFRAC NORM.DIST NORMDIST NORM.S.DIST NORMSDIST NORM.INV NORMINV NORM.S.INV NORMSINV STANDARDIZE
-BINOM.DIST BINOMDIST POISSON.DIST POISSON PMT FV PV NPER IPMT PPMT RATE EFFECT NOMINAL SLN SYD DDB ADDRESS ERROR.TYPE`;
+BINOM.DIST BINOMDIST POISSON.DIST POISSON PMT FV PV NPER IPMT PPMT RATE EFFECT NOMINAL SLN SYD DDB ADDRESS ERROR.TYPE CONCATENATE`;
 for (const n of LIFT_ALL.split(/\s+/)) lift(n, 'all');
-for (const n of ['VLOOKUP', 'HLOOKUP', 'MATCH', 'XMATCH', 'XLOOKUP', 'LOOKUP', 'RANK', 'RANK.EQ', 'RANK.AVG', 'FORECAST', 'FORECAST.LINEAR', 'TEXTBEFORE', 'TEXTAFTER', 'HYPERLINK']) lift(n, [0]);
+for (const n of ['VLOOKUP', 'HLOOKUP']) lift(n, [0, 2]);
+for (const n of ['MATCH', 'XMATCH', 'XLOOKUP', 'LOOKUP', 'RANK', 'RANK.EQ', 'RANK.AVG', 'FORECAST', 'FORECAST.LINEAR', 'TEXTBEFORE', 'TEXTAFTER', 'HYPERLINK']) lift(n, [0]);
 for (const n of ['COUNTIF', 'SUMIF', 'AVERAGEIF', 'LARGE', 'SMALL', 'PERCENTILE', 'PERCENTILE.INC', 'PERCENTILE.EXC', 'QUARTILE', 'QUARTILE.INC', 'QUARTILE.EXC', 'PERCENTRANK', 'PERCENTRANK.INC', 'PERCENTRANK.EXC']) lift(n, [1]);
 lift('COUNTIFS', Array.from({ length: 60 }, (_, i) => i * 2 + 1));
 for (const n of ['SUMIFS', 'AVERAGEIFS', 'MINIFS', 'MAXIFS']) lift(n, Array.from({ length: 60 }, (_, i) => i * 2 + 2));
 for (const n of ['NETWORKDAYS', 'NETWORKDAYS.INTL', 'WORKDAY', 'WORKDAY.INTL']) lift(n, [0, 1]);
+lift('INDEX', [1, 2]);
+for (const n of ['NETWORKDAYS', 'NETWORKDAYS.INTL', 'WORKDAY', 'WORKDAY.INTL', 'EDATE', 'EOMONTH', 'WEEKNUM', 'YEARFRAC', 'MROUND', 'QUOTIENT', 'EFFECT', 'NOMINAL', 'ISEVEN', 'ISODD']) FUNCS.get(n)!.liftArrays = true;
 function lift(name: string, which: FuncDef['lift']) {
   const d = FUNCS.get(name);
   if (!d) throw new Error('No such function: ' + name);

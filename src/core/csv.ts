@@ -1,6 +1,7 @@
 // CSV import / export.
-import { MAX_COLS, MAX_ROWS } from './addr';
+import { MAX_COLS, MAX_ROWS, keyCol, keyRow } from './addr';
 import { Sheet, Workbook } from './model';
+import { parseInput } from './input';
 import { applyInput, displayText } from './ops';
 
 export function detectDelimiter(text: string): string {
@@ -68,8 +69,8 @@ export function readCSV(text: string, delim?: string): Workbook {
       for (let c = 0; c < rows[r].length; c++) {
         const t = rows[r][c];
         if (t === '') continue;
-        // keep identifiers, long digit strings and "=..." as text so nothing is mangled
-        if (t[0] === '=' || /^[+-]?0\d/.test(t) || /^[+-]?\d{16,}$/.test(t)) {
+        // keep identifiers, long digit strings, 3-4 and "=..." as text so nothing is mangled
+        if (t[0] === '=' || /^[+-]?0\d/.test(t) || /^[+-]?\d{16,}$/.test(t) || /^\d+ *- *\d+$/.test(t) || (/^[-+]/.test(t) && parseInput(t).f !== undefined)) {
           wb.setValue(sheet, r, c, t);
           continue;
         }
@@ -88,10 +89,17 @@ export function readCSV(text: string, delim?: string): Workbook {
 export function writeCSV(wb: Workbook, sheet: Sheet, delim = ','): string {
   const used = sheet.usedRect();
   if (!used) return '';
+  // on a very large sheet rows end at their last used cell: one value far away must not write millions of commas
+  let last: Map<number, number> | null = null;
+  if ((used.r2 + 1) * (used.c2 + 1) > 5_000_000) {
+    last = new Map();
+    for (const k of sheet.cells.keys()) last.set(keyRow(k), Math.max(keyCol(k), last.get(keyRow(k)) ?? 0));
+  }
   const lines: string[] = [];
   for (let r = 0; r <= used.r2; r++) {
     const parts: string[] = [];
-    for (let c = 0; c <= used.c2; c++) {
+    const end = last ? last.get(r) ?? 0 : used.c2;
+    for (let c = 0; c <= end; c++) {
       const s = displayText(wb, sheet.get(r, c));
       parts.push(/["\r\n]/.test(s) || s.includes(delim) || (delim === ',' && /^\s|\s$/.test(s)) ? '"' + s.replace(/"/g, '""') + '"' : s);
     }

@@ -449,13 +449,19 @@ export class Grid {
   }
 
   // ------------------------------------------------------------------ fonts & text
+  private fontBook: unknown;
   private fontFor(styleIdx: number | undefined): string {
+    if (this.fontBook !== this.host.wb) {
+      // style numbers mean something else in another workbook
+      this.fontBook = this.host.wb;
+      this.fontCache.clear();
+    }
     const key = (styleIdx ?? 0) * 1000 + Math.round(this.zoom * 100);
     let f = this.fontCache.get(key);
     if (!f) {
       const st = this.host.wb.styleOf(styleIdx);
-      const px = (st.size ?? 11) * (4 / 3) * this.zoom;
-      f = `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px ${st.font ? `"${st.font}", ` : ''}${DEFAULT_FONT}`;
+      const px = (st.size ?? this.host.wb.baseFont.size) * (4 / 3) * this.zoom;
+      f = `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px "${st.font ?? this.host.wb.baseFont.name}", ${DEFAULT_FONT}`;
       if (this.fontCache.size > 2000) this.fontCache.clear();
       this.fontCache.set(key, f);
     }
@@ -859,7 +865,7 @@ export class Grid {
     if (cf?.italic && !st.italic) font = 'italic ' + font;
     const v = cell.v;
     const ha = st.h ?? (typeof v === 'number' ? 'right' : typeof v === 'boolean' || v instanceof FErr ? 'center' : 'left');
-    const fontPx = (st.size ?? 11) * (4 / 3) * z;
+    const fontPx = (st.size ?? this.host.wb.baseFont.size) * (4 / 3) * z;
     const pad = 3 * z;
     const indent = (st.indent ?? 0) * 9 * z;
     ctx.font = font;
@@ -2032,7 +2038,7 @@ export class Grid {
       const r = Math.floor(k / MAX_COLS);
       if (!rowSet.has(r) || cell.v === null) continue;
       const st = wb.styleOf(cell.s);
-      const px = (st.size ?? 11) * (4 / 3);
+      const px = (st.size ?? this.host.wb.baseFont.size) * (4 / 3);
       let lines = 1;
       if (st.wrap) {
         const c = k % MAX_COLS;

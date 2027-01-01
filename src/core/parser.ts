@@ -17,6 +17,7 @@ export type Node =
   | { k: 'ref'; sheet?: string; a: RefPart }
   | { k: 'range'; sheet?: string; a: RefPart; b: RefPart; whole?: 'col' | 'row' }
   | { k: 'name'; name: string }
+  | { k: 'sref'; ref: SRef } // Table1[Column]
   | { k: 'un'; op: '-' | '+'; x: Node }
   | { k: 'pct'; x: Node }
   | { k: 'bin'; op: string; l: Node; r: Node }
@@ -24,7 +25,15 @@ export type Node =
   | { k: 'array'; rows: (number | string | boolean | FErr)[][] }
   | { k: 'missing' };
 
-export type TokKind = 'num' | 'str' | 'bool' | 'err' | 'ref' | 'name' | 'func' | 'op' | 'lparen' | 'rparen' | 'comma' | 'lbrace' | 'rbrace' | 'ws' | 'bad';
+/** A structured reference: a table's columns and which of its rows. An empty table means the one around the cell. */
+export interface SRef {
+  table: string;
+  items: string[]; // #all, #data, #headers, #totals, #this row (lower case); none = the data rows
+  c1?: string;
+  c2?: string;
+}
+
+export type TokKind = 'sref' | 'num' | 'str' | 'bool' | 'err' | 'ref' | 'name' | 'func' | 'op' | 'lparen' | 'rparen' | 'comma' | 'lbrace' | 'rbrace' | 'ws' | 'bad';
 
 export interface Token {
   kind: TokKind;
@@ -38,7 +47,8 @@ export interface Token {
 
 export class ParseError extends Error {}
 
-const SHEET_PREFIX = "(?:'(?:[^']|'')+'|[A-Za-z_\\u00C0-\\uFFFF][\\w.\\u00C0-\\uFFFF]*)!";
+// [1]Sheet1! is a sheet of another workbook
+const SHEET_PREFIX = "(?:'(?:[^']|'')+'|(?:\\[\\d+\\])?[A-Za-z_\\u00C0-\\uFFFF][\\w.\\u00C0-\\uFFFF]*)!";
 const CELL = '\\$?[A-Za-z]{1,3}\\$?\\d+';
 const REF_RE = new RegExp(
   `^(${SHEET_PREFIX})?(${CELL}(?::${CELL})?|\\$?[A-Za-z]{1,3}:\\$?[A-Za-z]{1,3}|\\$?\\d+:\\$?\\d+)`,
@@ -54,7 +64,7 @@ function unquoteSheet(s: string): string {
 }
 
 export function quoteSheet(name: string): string {
-  if (/^[A-Za-z_][\w.]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) && !/^[Rr]\d*[Cc]\d*$/.test(name)) return name;
+  if (/^[A-Za-z_][\w.]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) && !/^[Rr]\d*[Cc]\d*$/.test(name) && !/^(true|false)$/i.test(name)) return name;
   return "'" + name.replace(/'/g, "''") + "'";
 }
 
@@ -101,6 +111,84 @@ function parseRefText(txt: string): { a: RefPart; b?: RefPart; whole?: 'col' | '
     };
   }
   return null;
+}
+
+/** End of the bracketed part that starts at i ('[' in it can be escaped with an apostrophe), or -1. */
+function bracketEnd(src: string, i: number): number {
+  let depth = 0;
+  for (let j = i; j < src.length; j++) {
+    if (src[j] === "'") j++;
+    else if (src[j] === '[') depth++;
+    else if (src[j] === ']' && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+
+export function parseSRef(text: string): SRef | null {
+  const at = text.indexOf('[');
+  if (at < 0 || bracketEnd(text, at) !== text.length) return null;
+  const out: SRef = { table: text.slice(0, at), items: [] };
+  let inner = text.slice(at + 1, -1).trim();
+  const plain = (s: string) => s.replace(/'([\s\S])/g, '$1');
+  if (inner.startsWith('@')) {
+    out.items.push('#this row');
+    inner = inner.slice(1).trim();
+  }
+  if (!inner) return out;
+  const parts: string[] = [];
+  let colon = false;
+  if (inner.startsWith('[')) {
+    let i = 0;
+    while (i < inner.length) {
+      const end = inner[i] === '[' ? bracketEnd(inner, i) : -1;
+      if (end < 0) return null;
+      parts.push(inner.slice(i + 1, end - 1));
+      i = end;
+      const sep = /^\s*([,:;])\s*/.exec(inner.slice(i));
+      if (!sep) {
+        if (inner.slice(i).trim()) return null;
+        break;
+      }
+      if (sep[1] === ':') colon = true;
+      i += sep[0].length;
+    }
+  } else parts.push(inner);
+  const cols: string[] = [];
+  for (const p of parts) {
+    if (p.trim().startsWith('#')) out.items.push(p.trim().toLowerCase());
+    else cols.push(plain(p));
+  }
+  if (cols.length > 2 || (cols.length === 2 && !colon)) return null;
+  if (out.items.some((x) => !['#all', '#data', '#headers', '#totals', '#this row'].includes(x))) return null;
+  [out.c1, out.c2] = cols;
+  return out;
+}
+
+/** The reference as Excel files spell it. */
+export function srefText(s: SRef): string {
+  const col = (c: string) => c.replace(/[[\]#'@]/g, "'$&");
+  const items = s.items.map((x) => (x === '#this row' ? '#This Row' : '#' + x[1].toUpperCase() + x.slice(2)));
+  const cols = s.c1 === undefined ? '' : s.c2 === undefined ? `[${col(s.c1)}]` : `[${col(s.c1)}]:[${col(s.c2)}]`;
+  // spaces at the ends of a name only count inside a second pair of brackets
+  if (!items.length && s.c2 === undefined && s.c1 !== s.c1?.trim()) return `${s.table}[${cols}]`;
+  if (!items.length) return s.table + (s.c2 === undefined ? cols || '[]' : `[${cols}]`);
+  if (items.length === 1 && !cols) return `${s.table}[${items[0]}]`;
+  return `${s.table}[${items.map((x) => `[${x}]`).join(',')}${cols ? ',' + cols : ''}]`;
+}
+
+/** Replace the structured references in a formula. Bare table names come as a reference without brackets. */
+export function rewriteSRefs(formula: string, edit: (s: SRef, bare: boolean) => string | null): string {
+  let out = '';
+  let pos = 0;
+  for (const t of tokenize(formula)) {
+    if (t.kind !== 'sref' && t.kind !== 'name') continue;
+    const s = t.kind === 'sref' ? parseSRef(t.text) : { table: t.text, items: [] };
+    const next = s && edit(s, t.kind === 'name');
+    if (next === null || next === undefined) continue;
+    out += formula.slice(pos, t.start) + next;
+    pos = t.end;
+  }
+  return out + formula.slice(pos);
 }
 
 export function tokenize(src: string, keepWs = false): Token[] {
@@ -162,7 +250,7 @@ export function tokenize(src: string, keepWs = false): Token[] {
     }
     const rest = i === 0 ? src : src.slice(i);
     // references first (they begin with a letter, $, digit or quote)
-    if (/[A-Za-z_$'\dÀ-￿]/.test(ch)) {
+    if (/[A-Za-z_$'\dÀ-￿[]/.test(ch)) {
       const m = REF_RE.exec(rest);
       if (m) {
         const after = rest[m[0].length];
@@ -200,6 +288,12 @@ export function tokenize(src: string, keepWs = false): Token[] {
       if (m) {
         const text = m[0];
         const next = rest[text.length];
+        const close = next === '[' ? bracketEnd(rest, text.length) : -1;
+        if (close > 0) {
+          out.push({ kind: 'sref', text: rest.slice(0, close), start: i, end: i + close });
+          i += close;
+          continue;
+        }
         // skip whitespace to find '('
         if (next === '(') {
           out.push({ kind: 'func', text, start: i, end: i + text.length });
@@ -207,6 +301,14 @@ export function tokenize(src: string, keepWs = false): Token[] {
           out.push({ kind: 'bool', text, start: i, end: i + text.length });
         } else out.push({ kind: 'name', text, start: i, end: i + text.length });
         i += text.length;
+        continue;
+      }
+    }
+    if (ch === '[') {
+      const close = bracketEnd(src, i);
+      if (close > 0) {
+        out.push({ kind: 'sref', text: src.slice(i, close), start: i, end: close });
+        i = close;
         continue;
       }
     }
@@ -254,6 +356,10 @@ const PREC: Record<string, number> = {
 
 const MAX_PARSE_DEPTH = 500;
 const MAX_PARSE_OPS = 2000;
+
+const REF_FUNCS = new Set(['INDEX', 'OFFSET', 'INDIRECT', 'CHOOSE', 'IF', 'IFS', 'SWITCH', 'XLOOKUP', 'LET', 'ANCHORARRAY', 'SINGLE', '_RANGE', '_ISECT', '_UNION']);
+/** Could this be a reference, so that ":", a space or "," after it can join it to another? */
+const givesRef = (n: Node): boolean => n.k === 'ref' || n.k === 'range' || n.k === 'name' || n.k === 'sref' || n.k === 'err' || (n.k === 'call' && REF_FUNCS.has(n.name));
 
 export function parseFormula(src: string): Node {
   // src without the leading "="
@@ -305,13 +411,34 @@ export function parseFormula(src: string): Node {
     }
     if (t && t.kind === 'op' && t.text === '@') {
       next();
-      return { k: 'call', name: 'SINGLE', args: [parsePostfix()] };
+      return parsePostfix({ k: 'call', name: 'SINGLE', args: [parseRefs()] }); // @A1% is (@A1)%
     }
     return parsePostfix();
   }
 
-  function parsePostfix(): Node {
-    let x = parsePrimary();
+  /** A value, or references joined by ":" and by a space (the cells they share). */
+  function parseRefs(): Node {
+    let left = parsePrimary();
+    for (;;) {
+      const t = peek();
+      if (!t || !givesRef(left)) return left;
+      if (t.kind === 'op' && t.text === ':') {
+        next();
+        left = { k: 'call', name: '_RANGE', args: [left, parsePrimary()] };
+        continue;
+      }
+      if (t.start === toks[p - 1].end || !['ref', 'name', 'sref', 'func', 'lparen', 'err'].includes(t.kind)) return left;
+      let right = parsePrimary();
+      while (peek()?.kind === 'op' && peek().text === ':') {
+        next();
+        right = { k: 'call', name: '_RANGE', args: [right, parsePrimary()] };
+      }
+      if (!givesRef(right)) throw new ParseError('Unexpected ' + t.text);
+      left = { k: 'call', name: '_ISECT', args: [left, right] };
+    }
+  }
+
+  function parsePostfix(x: Node = parseRefs()): Node {
     while (peek() && peek().kind === 'op' && peek().text === '%') {
       next();
       x = { k: 'pct', x };
@@ -382,7 +509,6 @@ export function parseFormula(src: string): Node {
         return { k: 'err', v: errFromCode(t.text)! };
       case 'ref': {
         const rg = t.range!;
-        // allow A1:B2 or A1:INDEX(...)? keep simple
         if (rg.b) return { k: 'range', sheet: t.sheet, a: rg.a, b: rg.b, whole: rg.whole };
         // A1 : B2 written with the colon operator is handled below
         const nx = peek();
@@ -404,6 +530,11 @@ export function parseFormula(src: string): Node {
       }
       case 'name':
         return { k: 'name', name: t.text };
+      case 'sref': {
+        const ref = parseSRef(t.text);
+        if (!ref) throw new ParseError('Bad table reference');
+        return { k: 'sref', ref };
+      }
       case 'func': {
         const l = next();
         if (!l || l.kind !== 'lparen') throw new ParseError('Expected (');
@@ -412,7 +543,17 @@ export function parseFormula(src: string): Node {
       case 'lbrace':
         return parseArray();
       case 'lparen': {
-        const e = parseExpr(1);
+        let e = parseExpr(1);
+        if (peek()?.kind === 'comma' && givesRef(e)) {
+          const args = [e];
+          while (peek()?.kind === 'comma') {
+            next();
+            const x = parseExpr(1);
+            if (!givesRef(x)) throw new ParseError('Missing )');
+            args.push(x);
+          }
+          e = { k: 'call', name: '_UNION', args };
+        }
         const r = next();
         if (!r || r.kind !== 'rparen') throw new ParseError('Missing )');
         return e;

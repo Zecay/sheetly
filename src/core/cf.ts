@@ -1,10 +1,10 @@
 // Conditional formatting evaluation.
 import { cellKey } from './addr';
-import { Ctx, compareValues, evaluate, parseNumberText } from './eval';
-import { CFRule, Sheet, Workbook } from './model';
+import { Ctx, compareValues, evaluate, numToStr, parseNumberText } from './eval';
+import { wildcardRe } from './functions';
+import { CFPoint, CFRule, Sheet, Workbook } from './model';
 import { Node, parseFormula, shiftFormula } from './parser';
 import { FErr, Value } from './values';
-import { displayText } from './ops';
 
 export interface CFResult {
   color?: string;
@@ -33,6 +33,7 @@ interface RuleStats {
   mid: number;
   avg: number;
   sd: number;
+  errors: boolean;
   counts?: Map<string, number>;
   sorted?: number[];
 }
@@ -73,6 +74,10 @@ function evalText(wb: Workbook, sheet: Sheet, r: number, c: number, text: string
   }
 }
 
+const plainText = (v: Value): string => (v === null ? '' : typeof v === 'number' ? numToStr(v) : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(v));
+/** Duplicates are counted like COUNTIF does: the number 10 and the text "10" are the same. */
+const countKey = (v: Value): string => (v instanceof FErr ? 'e:' + v.code : typeof v === 'boolean' ? 'b:' + v : plainText(v).toLowerCase());
+
 const hexToRgb = (h: string): [number, number, number] => {
   const m = /^#?([0-9a-f]{6})$/i.exec(h);
   if (!m) return [255, 255, 255];
@@ -97,11 +102,15 @@ export class CFEngine {
     const counts = new Map<string, number>();
     const { r1, c1, r2, c2 } = rule.rect;
     const area = (r2 - r1 + 1) * (c2 - c1 + 1);
+    let filled = 0;
+    let errors = false;
     const visit = (cell: { v: Value } | undefined) => {
       if (!cell || cell.v === null) return;
+      filled++;
+      if (cell.v instanceof FErr) errors = true;
       if (typeof cell.v === 'number') nums.push(cell.v);
       if (rule.type === 'dup' || rule.type === 'unique') {
-        const k = typeof cell.v + ':' + String(cell.v instanceof FErr ? cell.v.code : cell.v).toLowerCase();
+        const k = countKey(cell.v);
         counts.set(k, (counts.get(k) ?? 0) + 1);
       }
     };
@@ -116,13 +125,14 @@ export class CFEngine {
         if (r >= r1 && r <= r2 && c >= c1 && c <= c2) visit(cell);
       }
     }
+    if (area > filled) counts.set('', (counts.get('') ?? 0) + area - filled); // empty cells count as empty texts
     nums.sort((a, b) => a - b);
     const min = nums.length ? nums[0] : 0;
     const max = nums.length ? nums[nums.length - 1] : 0;
     const mid = nums.length ? (nums.length % 2 ? nums[nums.length >> 1] : (nums[(nums.length >> 1) - 1] + nums[nums.length >> 1]) / 2) : 0;
     const avg = nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
     const sd = nums.length ? Math.sqrt(nums.reduce((a, b) => a + (b - avg) * (b - avg), 0) / nums.length) : 0;
-    st = { version: this.wb.dataVersion, min, max, mid, avg, sd, counts, sorted: nums };
+    st = { version: this.wb.dataVersion, min, max, mid, avg, sd, errors, counts, sorted: nums };
     this.stats.set(rule.id, st);
     this.pruneStats();
     return st;
@@ -159,7 +169,7 @@ export class CFEngine {
     return out;
   }
 
-  private thresholdValue(sheet: Sheet, t: NonNullable<CFRule['thresholds']>[number], st: RuleStats, r: number, c: number): number | null {
+  private thresholdValue(sheet: Sheet, t: { type: string; val: string }, st: RuleStats, r: number, c: number): number | null {
     if (t.type === 'percent') {
       const p = parseFloat(t.val);
       return Number.isFinite(p) ? st.min + ((st.max - st.min) * p) / 100 : null;
@@ -190,39 +200,39 @@ export class CFEngine {
     const hit = (): CFResult => ({ color: style.color, fill: style.fill, bold: style.bold, italic: style.italic });
     switch (rule.type) {
       case 'cell': {
-        if (v === null || v instanceof FErr) return rule.op === '<>' && v === null ? hit() : null;
+        // compares like a formula does: an empty cell is 0 or "", and numbers come before texts before TRUE and FALSE
+        if (v instanceof FErr) return null;
         // A formula operand is written for the rule's first cell and follows each cell, like Excel.
         const operand = (t: string) => evalText(this.wb, sheet, r, c, t.trim().startsWith('=') ? '=' + shiftFormula(t.trim().slice(1), r - rule.rect.r1, c - rule.rect.c1) : t);
         const a = operand(rule.v1 ?? '');
+        if (a instanceof FErr) return null;
         const op = rule.op ?? '>';
         if (op === 'between' || op === 'notbetween') {
           const b = operand(rule.v2 ?? '');
-          if (typeof v === 'number' && typeof a === 'number' && typeof b === 'number') {
-            const inside = v >= Math.min(a, b) && v <= Math.max(a, b);
-            return (op === 'between') === inside ? hit() : null;
-          }
-          return null;
-        }
-        if (typeof v !== typeof a && !(typeof v === 'number' && typeof a === 'number')) {
-          return op === '<>' ? hit() : null;
+          if (b instanceof FErr) return null;
+          const [lo, hi] = compareValues(a, b) <= 0 ? [a, b] : [b, a];
+          const inside = compareValues(v, lo) >= 0 && compareValues(v, hi) <= 0;
+          return (op === 'between') === inside ? hit() : null;
         }
         const cmp = compareValues(v, a);
         const ok = op === '>' ? cmp > 0 : op === '<' ? cmp < 0 : op === '>=' ? cmp >= 0 : op === '<=' ? cmp <= 0 : op === '=' ? cmp === 0 : cmp !== 0;
         return ok ? hit() : null;
       }
       case 'text': {
-        const text = displayText(this.wb, sheet.cells.get(cellKey(r, c))).toLowerCase();
-        const q = (rule.v1 ?? '').toLowerCase();
+        // Excel looks at the value, not at how it is shown, and "contains" knows the * and ? wildcards
         const op = rule.op ?? 'contains';
-        const ok = op === 'contains' ? text.includes(q) : op === 'notcontains' ? !text.includes(q) : op === 'begins' ? text.startsWith(q) : text.endsWith(q);
-        return ok && v !== null ? hit() : null;
+        if (v instanceof FErr) return op === 'notcontains' ? hit() : null;
+        const text = plainText(v).toLowerCase();
+        const q = (rule.v1 ?? '').toLowerCase();
+        const has = /[*?~]/.test(q) ? wildcardRe('*' + (q === '~' ? '' : q) + '*').test(text) : text.includes(q);
+        const ok = op === 'contains' ? has && v !== null : op === 'notcontains' ? !has || v === null : op === 'begins' ? text.startsWith(q) : text.endsWith(q);
+        return ok && (v !== null || op === 'notcontains') ? hit() : null;
       }
       case 'dup':
       case 'unique': {
         if (v === null) return null;
         const st = this.statsFor(sheet, rule);
-        const k = typeof v + ':' + String(v instanceof FErr ? v.code : v).toLowerCase();
-        const n = st.counts!.get(k) ?? 0;
+        const n = st.counts!.get(countKey(v)) ?? 0;
         return (rule.type === 'dup' ? n > 1 : n === 1) ? hit() : null;
       }
       case 'top':
@@ -238,6 +248,7 @@ export class CFEngine {
       case 'below': {
         if (typeof v !== 'number') return null;
         const st = this.statsFor(sheet, rule);
+        if (rule.stdDev && st.errors) return null;
         const off = (rule.stdDev ?? 0) * st.sd;
         const ok = rule.type === 'above' ? (rule.equal ? v >= st.avg + off : v > st.avg + off) : rule.equal ? v <= st.avg - off : v < st.avg - off;
         return ok ? hit() : null;
@@ -254,19 +265,23 @@ export class CFEngine {
         } catch {
           return null;
         }
-        const truthy = typeof res === 'boolean' ? res : typeof res === 'number' ? res !== 0 : false;
+        const truthy = typeof res === 'boolean' ? res : typeof res === 'number' ? res !== 0 : typeof res === 'string' && /^true$/i.test(res);
         return truthy ? hit() : null;
       }
       case 'scale': {
         if (typeof v !== 'number') return null;
         const st = this.statsFor(sheet, rule);
         const cols = rule.colors ?? ['#f8696b', '#63be7b'];
-        if (st.max === st.min) return { fill: cols[0] };
-        if (cols.length === 3) {
-          if (v <= st.mid) return { fill: lerp(cols[0], cols[1], st.mid === st.min ? 1 : (v - st.min) / (st.mid - st.min)) };
-          return { fill: lerp(cols[1], cols[2], st.max === st.mid ? 1 : (v - st.mid) / (st.max - st.mid)) };
-        }
-        return { fill: lerp(cols[0], cols[1], (v - st.min) / (st.max - st.min)) };
+        const points = rule.points?.length === cols.length ? rule.points : cols.map((_, k): CFPoint => (k === 0 ? { type: 'min' } : k === cols.length - 1 ? { type: 'max' } : { type: 'percentile', val: '50' }));
+        const at = points.map((p) => (p.type === 'min' ? st.min : p.type === 'max' ? st.max : this.thresholdValue(sheet, { type: p.type, val: p.val ?? '0' }, st, r, c)));
+        if (at.some((x) => x === null)) return null;
+        const ends = [at[0]!, at[at.length - 1]!].sort((x, y) => x - y);
+        const stops = at.length === 3 ? [ends[0], Math.min(ends[1], Math.max(ends[0], at[1]!)), ends[1]] : ends;
+        const k = stops.length === 3 && (v > stops[1] || (v === stops[1] && at[1] === ends[1])) ? 1 : 0;
+        const [lo, hi] = [stops[k], stops[k + 1]];
+        // lowest and highest the same: the last color of this part, except when every value is equal
+        const t = hi === lo ? (st.max === st.min && stops.length === 2 ? 0 : 1) : (v - lo) / (hi - lo);
+        return { fill: lerp(cols[k], cols[k + 1], Math.min(1, Math.max(0, t))) };
       }
       case 'bar': {
         if (typeof v !== 'number') return null;

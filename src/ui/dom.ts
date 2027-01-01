@@ -370,5 +370,5 @@ export function toast(msg: string): void {
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => t!.classList.remove('show'), 2600);
+  toastTimer = window.setTimeout(() => t!.classList.remove('show'), Math.max(2600, msg.length * 60));
 }

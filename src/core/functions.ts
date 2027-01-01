@@ -1,12 +1,12 @@
 // Built-in worksheet functions.
 import { formatValue, FILL_MARK } from './numfmt';
 import {
-  Arg, Ctx, FUNCS, FuncDef, RangeVal, clampRange, compareValues, evalNode, forEachCell, getCellValue, isArr, isRange,
-  isMulti, mapArrays, numToStr, parseDateText, scalar, toBool, toMatrix, toNum, toStr, monthIndex, parseNumberText,
+  Arg, Ctx, FUNCS, FuncDef, RangeVal, compareValues, forEachCell, getCellValue, isArr, isRange,
+  isMulti, mapArrays, parseDateText, scalar, toBool, toMatrix, toMatrixFull, toNum, toStr, parseNumberText,
 } from './eval';
-import { E, FErr, Value, isErr, nowSerial, serialToTime, serialToYmd, todaySerial, weekdayOf, ymdToSerial } from './values';
+import { E, FErr, Value, WIN, compareText, errFromCode, isErr, nowSerial, serialToTime, serialToYmd, todaySerial, upper, weekdayOf, ymdToSerial } from './values';
 import type { Node } from './parser';
-import { MAX_COLS, MAX_ROWS, keyCol, keyRow } from './addr';
+import { MAX_ROWS, keyCol, keyRow } from './addr';
 
 type Opts = Partial<Pick<FuncDef, 'volatile' | 'noScalar' | 'array'>>;
 
@@ -29,6 +29,13 @@ export function num(a: Arg, c: Ctx): number | FErr {
 export function str(a: Arg, c: Ctx): string | FErr {
   return toStr(sv(a, c));
 }
+
+/** A yes/no argument: numbers and TRUE/FALSE (also as text) count, other text is #VALUE!. */
+export function flag(a: Arg | undefined, c: Ctx, d = false): boolean | FErr {
+  return a === undefined ? d : toBool(sv(a, c));
+}
+/** A skipped argument, or a single empty cell. */
+export const blank = (a: Arg): boolean => a === null || (isRange(a) && a.r1 === a.r2 && a.c1 === a.c2 && getCellValue(a.sheet, a.r1, a.c1) === null);
 
 /** Numbers from args following SUM/AVERAGE rules. */
 export function collectNums(args: Arg[], c: Ctx): number[] | FErr {
@@ -111,7 +118,8 @@ export function makeCriteria(crit: Value): (v: Value) => boolean {
       }
     };
   }
-  const upper = rest.toUpperCase();
+  const up = upper(rest);
+  const errWanted = rest[0] === '#' ? errFromCode(rest) : null;
   if (op === '=' || op === '<>') {
     if (rest === '') {
       return op === '='
@@ -121,15 +129,17 @@ export function makeCriteria(crit: Value): (v: Value) => boolean {
     const hasWild = /[*?~]/.test(rest);
     const re = hasWild ? wildcardRe(rest) : null;
     const test = (v: Value): boolean => {
-      if (typeof v === 'string') return re ? re.test(v) : v.toUpperCase() === upper;
-      if (typeof v === 'boolean') return (v ? 'TRUE' : 'FALSE') === upper;
-      return false;
+      if (typeof v === 'string') return re ? re.test(v) : upper(v) === up;
+      if (typeof v === 'boolean') return (v ? 'TRUE' : 'FALSE') === up;
+      return !!errWanted && v instanceof FErr && v.code === errWanted.code;
     };
     return op === '=' ? test : (v) => !test(v);
   }
+  if (rest === '') return () => false;
+  const bool = up === 'TRUE' || up === 'FALSE';
   return (v) => {
-    if (typeof v !== 'string') return false;
-    const c2 = v.toUpperCase() < upper ? -1 : v.toUpperCase() > upper ? 1 : 0;
+    if (typeof v !== (bool ? 'boolean' : 'string')) return false;
+    const c2 = bool ? Number(v) - Number(up === 'TRUE') : compareText(v as string, rest);
     switch (op) {
       case '<': return c2 < 0;
       case '>': return c2 > 0;
@@ -219,10 +229,6 @@ function matchIf(pairs: [Arg, Arg][], c: Ctx, cb: (dr: number, dc: number) => vo
   return null;
 }
 
-function fl(v: number): number {
-  return Math.floor(v);
-}
-
 // ---------- math ----------
 
 def('SUM', 1, INF, 'number1, [number2], ...', 'Adds all the numbers in a range of cells.', (a, c) => {
@@ -235,7 +241,7 @@ def('SUM', 1, INF, 'number1, [number2], ...', 'Adds all the numbers in a range o
 def('PRODUCT', 1, INF, 'number1, [number2], ...', 'Multiplies all the numbers given as arguments.', (a, c) => {
   const n = collectNums(a, c);
   if (n instanceof FErr) return n;
-  return n.reduce((p, x) => p * x, 1);
+  return n.length ? n.reduce((p, x) => p * x, 1) : 0;
 });
 def('SUMSQ', 1, INF, 'number1, [number2], ...', 'Returns the sum of the squares of the arguments.', (a, c) => {
   const n = collectNums(a, c);
@@ -267,8 +273,9 @@ def('MEDIAN', 1, INF, 'number1, [number2], ...', 'Returns the median of the give
   return n.length % 2 ? n[m] : (n[m - 1] + n[m]) / 2;
 });
 def('MODE', 1, INF, 'number1, [number2], ...', 'Returns the most frequent value in a data set.', (a, c) => {
-  const n = collectNums(a, c);
+  const n = collectNums(a.filter((x) => typeof x !== 'string' && typeof x !== 'boolean'), c);
   if (n instanceof FErr) return n;
+  if (a.some(blank)) return E.VALUE;
   const cnt = new Map<number, number>();
   let best = 0;
   let bv: number | null = null;
@@ -306,7 +313,7 @@ def('COUNT', 1, INF, 'value1, [value2], ...', 'Counts how many numbers are in th
     if (isRange(x)) forEachCell(x, (v) => { if (typeof v === 'number') n++; });
     else if (isArr(x)) { for (const r of x.rows) for (const v of r) if (typeof v === 'number') n++; }
     else if (typeof x === 'number' || (typeof x === 'string' && toNum(x) !== E.VALUE && !isErr(toNum(x)))) n++;
-    else if (typeof x === 'boolean') n++;
+    else if (typeof x === 'boolean' || x === null) n++;
   }
   return n;
 });
@@ -314,7 +321,7 @@ def('COUNTA', 1, INF, 'value1, [value2], ...', 'Counts how many values are in th
   let n = 0;
   for (const x of a) {
     if (isRange(x)) forEachCell(x, () => { n++; });
-    else if (isArr(x)) { for (const r of x.rows) for (const v of r) if (v !== null) n++; }
+    else if (isArr(x)) n += x.rows.reduce((t, r) => t + r.length, 0); // a blank inside an array counts, as in Excel
     else n++;
   }
   return n;
@@ -343,14 +350,15 @@ def('SMALL', 2, 2, 'array, k', 'Returns the k-th smallest value in a data set.',
   if (k instanceof FErr) return k;
   if (k < 1 || k > n.length) return E.NUM;
   n.sort((x, y) => x - y);
-  return n[Math.ceil(k) - 1];
+  return n[Math.floor(k) - 1];
 });
 def('RANK', 2, 3, 'number, ref, [order]', 'Returns the rank of a number in a list of numbers.', (a, c) => {
   const x = num(a[0], c);
   if (x instanceof FErr) return x;
   const n = collectNums([a[1]], c);
   if (n instanceof FErr) return n;
-  const asc = a[2] !== undefined && num(a[2], c) !== 0;
+  const asc = flag(a[2], c);
+  if (asc instanceof FErr) return asc;
   if (!n.includes(x)) return E.NA;
   return 1 + n.filter((v) => (asc ? v < x : v > x)).length;
 });
@@ -380,7 +388,9 @@ def('MOD', 2, 2, 'number, divisor', 'Returns the remainder after a number is div
   if (x instanceof FErr) return x;
   if (y instanceof FErr) return y;
   if (y === 0) return E.DIV0;
-  return x - y * Math.floor(x / y);
+  if (Math.abs(x / y) >= 1125900000000) return E.NUM;
+  const r = x % y;
+  return r && r < 0 !== y < 0 ? r + y : r + 0;
 });
 def('POWER', 2, 2, 'number, power', 'Returns the result of a number raised to a power.', (a, c) => {
   const x = num(a[0], c);
@@ -416,14 +426,15 @@ def('LOG', 1, 2, 'number, [base]', 'Returns the logarithm of a number to a speci
   if (x instanceof FErr) return x;
   const b = a[1] === undefined ? 10 : num(a[1], c);
   if (b instanceof FErr) return b;
-  if (x <= 0 || b <= 0 || b === 1) return E.NUM;
+  if (x <= 0 || b <= 0) return E.NUM;
+  if (b === 1) return E.DIV0;
   return Math.log(x) / Math.log(b);
 });
 def('PI', 0, 0, '', 'Returns the value of pi.', () => Math.PI);
 for (const [n, f] of [['SIN', Math.sin], ['COS', Math.cos], ['TAN', Math.tan], ['ATAN', Math.atan], ['DEGREES', (x: number) => (x * 180) / Math.PI], ['RADIANS', (x: number) => (x * Math.PI) / 180]] as [string, (x: number) => number][]) {
   def(n, 1, 1, 'number', 'Trigonometric function.', (a, c) => {
     const x = num(a[0], c);
-    return x instanceof FErr ? x : f(x);
+    return x instanceof FErr ? x : n.length === 3 && Math.abs(x) >= 134217728 ? E.NUM : f(x);
   });
 }
 
@@ -431,7 +442,9 @@ export function roundTo(x: number, d: number, mode: 'near' | 'up' | 'down'): num
   const p = Math.pow(10, d);
   const sgn = x < 0 ? -1 : 1;
   const ax = Math.abs(x);
-  let y = ax * p;
+  const y = ax * p;
+  if (!Number.isFinite(y)) return x; // more decimals than a number has
+  if (p === 0) return 0;
   // cleanup float noise like 1.005*100 = 100.49999999999999
   const yc = parseFloat(y.toPrecision(15));
   let r: number;
@@ -483,21 +496,8 @@ def('RANDBETWEEN', 2, 2, 'bottom, top', 'Returns a random integer between the nu
   return l + Math.floor(Math.random() * (h - l + 1));
 }, { volatile: true });
 def('SUMPRODUCT', 1, INF, 'array1, [array2], ...', 'Returns the sum of the products of corresponding ranges or arrays.', (a) => {
-  const ms = a.map((x) => {
-    if (isRange(x)) {
-      const rows = x.r2 - x.r1 + 1;
-      const cols = x.c2 - x.c1 + 1;
-      const cr = clampRange(x);
-      const m: Value[][] = [];
-      for (let r = 0; r < rows; r++) {
-        const row: Value[] = [];
-        for (let cc = 0; cc < cols; cc++) row.push(x.r1 + r <= cr.r2 && x.c1 + cc <= cr.c2 ? getCellValue(x.sheet, x.r1 + r, x.c1 + cc) : null);
-        m.push(row);
-      }
-      return m;
-    }
-    return toMatrix(x);
-  });
+  if (a.some(blank)) return E.VALUE;
+  const ms = a.map((x) => toMatrixFull(x));
   const rows = ms[0].length;
   const cols = ms[0][0].length;
   for (const m of ms) if (m.length !== rows || m[0].length !== cols) return E.VALUE;
@@ -609,7 +609,19 @@ lazy('IF', 2, 3, 'logical_test, value_if_true, [value_if_false]', 'Checks a cond
 lazy('IFS', 2, INF, 'logical_test1, value_if_true1, ...', 'Checks multiple conditions and returns the first match.', (a, c, ev) => {
   if (a.length % 2) return E.VALUE;
   for (let i = 0; i < a.length; i += 2) {
-    const b = toBool(sv(ev(a[i]), c));
+    const t = ev(a[i]);
+    if (isMulti(t)) {
+      const all = [t, ...a.slice(i + 1).map(ev)];
+      return mapArrays(all, all.map((x) => isRange(x) || isArr(x)), (one) => {
+        for (let k = 0; k < one.length; k += 2) {
+          const b = toBool(one[k] as Value);
+          if (b instanceof FErr) return b;
+          if (b) return one[k + 1] as Value;
+        }
+        return E.NA;
+      });
+    }
+    const b = toBool(sv(t, c));
     if (b instanceof FErr) return b;
     if (b) return ev(a[i + 1]);
   }
@@ -628,19 +640,43 @@ lazy('IFNA', 2, 2, 'value, value_if_na', 'Returns a value you specify if the for
   return s instanceof FErr && s.code === '#N/A' ? ev(a[1]) : v;
 });
 lazy('CHOOSE', 2, INF, 'index_num, value1, [value2], ...', 'Chooses a value from a list of values.', (a, c, ev) => {
-  const i = toNum(sv(ev(a[0]), c));
+  const at = ev(a[0]);
+  if (isMulti(at)) {
+    const all = [at, ...a.slice(1).map(ev)];
+    return mapArrays(all, all.map((x) => isRange(x) || isArr(x)), (one) => {
+      const n = toNum(one[0] as Value);
+      return n instanceof FErr ? n : n < 1 || n >= one.length ? E.VALUE : (one[Math.floor(n)] as Value);
+    });
+  }
+  const i = toNum(sv(at, c));
   if (i instanceof FErr) return i;
   const k = Math.floor(i);
   if (k < 1 || k >= a.length) return E.VALUE;
   return ev(a[k]);
 });
 lazy('SWITCH', 3, INF, 'expression, value1, result1, [default_or_value2, result2], ...', 'Evaluates an expression against a list of values and returns the matching result.', (a, c, ev) => {
-  const x = sv(ev(a[0]), c);
+  const same = (x: Value, v: Value) => compareValues(x ?? 0, v ?? 0) === 0;
+  const first = ev(a[0]);
+  if (isMulti(first)) {
+    const all = [first, ...a.slice(1).map(ev)];
+    return mapArrays(all, all.map((x) => isRange(x) || isArr(x)), (one) => {
+      const list = one as Value[];
+      if (list[0] instanceof FErr) return list[0];
+      let i = 1;
+      for (; i + 1 < list.length; i += 2) {
+        if (list[i] instanceof FErr) return list[i];
+        if (same(list[0], list[i])) return list[i + 1];
+      }
+      return i < list.length ? list[i] : E.NA;
+    });
+  }
+  const x = sv(first, c);
   if (x instanceof FErr) return x;
   let i = 1;
   for (; i + 1 < a.length; i += 2) {
     const v = sv(ev(a[i]), c);
-    if (compareValues(x, v) === 0) return ev(a[i + 1]);
+    if (v instanceof FErr) return v;
+    if (same(x, v)) return ev(a[i + 1]);
   }
   return i < a.length ? ev(a[i]) : E.NA;
 });
@@ -659,6 +695,7 @@ function boolArgs(a: Arg[], c: Ctx): boolean[] | FErr {
       if (err) return err;
     } else {
       const b = toBool(x);
+      if (b instanceof FErr && typeof x === 'string') continue; // other text does not count, as in a cell
       if (b instanceof FErr) return b;
       out.push(b);
     }
@@ -678,7 +715,7 @@ def('OR', 1, INF, 'logical1, [logical2], ...', 'Returns TRUE if any argument is 
 def('XOR', 1, INF, 'logical1, [logical2], ...', 'Returns a logical exclusive OR of all arguments.', (a, c) => {
   const b = boolArgs(a, c);
   if (b instanceof FErr) return b;
-  return b.filter(Boolean).length % 2 === 1;
+  return b.length ? b.filter(Boolean).length % 2 === 1 : E.VALUE;
 });
 def('NOT', 1, 1, 'logical', 'Reverses the logic of its argument.', (a, c) => {
   const b = toBool(sv(a[0], c));
@@ -712,13 +749,15 @@ def('ISODD', 1, 1, 'number', 'Returns TRUE if the number is odd.', (a, c) => {
   const x = num(a[0], c);
   return x instanceof FErr ? x : Math.floor(Math.abs(x)) % 2 === 1;
 });
+/** N and T look at the first cell of a range. */
+const firstOf = (a: Arg, c: Ctx): Value => (isRange(a) ? getCellValue(a.sheet, a.r1, a.c1) : sv(a, c));
 def('NA', 0, 0, '', 'Returns the error value #N/A.', () => E.NA);
 def('N', 1, 1, 'value', 'Returns a value converted to a number.', (a, c) => {
-  const v = sv(a[0], c);
+  const v = firstOf(a[0], c);
   return typeof v === 'number' ? v : typeof v === 'boolean' ? (v ? 1 : 0) : v instanceof FErr ? v : 0;
 });
 def('T', 1, 1, 'value', 'Converts its arguments to text.', (a, c) => {
-  const v = sv(a[0], c);
+  const v = firstOf(a[0], c);
   return typeof v === 'string' ? v : v instanceof FErr ? v : '';
 });
 
@@ -762,13 +801,21 @@ def('TEXTJOIN', 3, INF, 'delimiter, ignore_empty, text1, [text2], ...', 'Combine
   }
   return parts.join(d);
 });
+/** The characters of a text. An emoji is one character, as in Excel. */
+const chars = (s: string): string | string[] => (/[\ud800-\udbff]/.test(s) ? Array.from(s) : s);
+const part = (s: string, from: number, to?: number): string => {
+  const t = chars(s).slice(from, to);
+  return typeof t === 'string' ? t : t.join('');
+};
+const MAX_INT = 2147483647;
+
 def('LEFT', 1, 2, 'text, [num_chars]', 'Returns the leftmost characters from a text value.', (a, c) => {
   const s = str(a[0], c);
   if (s instanceof FErr) return s;
   const n = a[1] === undefined ? 1 : num(a[1], c);
   if (n instanceof FErr) return n;
   if (n < 0) return E.VALUE;
-  return s.slice(0, Math.floor(n));
+  return part(s, 0, Math.floor(n));
 });
 def('RIGHT', 1, 2, 'text, [num_chars]', 'Returns the rightmost characters from a text value.', (a, c) => {
   const s = str(a[0], c);
@@ -776,7 +823,7 @@ def('RIGHT', 1, 2, 'text, [num_chars]', 'Returns the rightmost characters from a
   const n = a[1] === undefined ? 1 : num(a[1], c);
   if (n instanceof FErr) return n;
   if (n < 0) return E.VALUE;
-  return n < 1 ? '' : s.slice(-Math.floor(n));
+  return n < 1 ? '' : part(s, -Math.floor(n));
 });
 def('MID', 3, 3, 'text, start_num, num_chars', 'Returns a specific number of characters from a text string.', (a, c) => {
   const s = str(a[0], c);
@@ -785,16 +832,16 @@ def('MID', 3, 3, 'text, start_num, num_chars', 'Returns a specific number of cha
   if (s instanceof FErr) return s;
   if (st instanceof FErr) return st;
   if (n instanceof FErr) return n;
-  if (st < 1 || n < 0) return E.VALUE;
-  return s.substr(Math.floor(st) - 1, Math.floor(n));
+  if (st < 1 || n < 0 || st > MAX_INT || n > MAX_INT) return E.VALUE;
+  return part(s, Math.floor(st) - 1, Math.floor(st) - 1 + Math.floor(n));
 });
 def('LEN', 1, 1, 'text', 'Returns the number of characters in a text string.', (a, c) => {
   const s = str(a[0], c);
-  return s instanceof FErr ? s : s.length;
+  return s instanceof FErr ? s : chars(s).length;
 });
 def('UPPER', 1, 1, 'text', 'Converts text to uppercase.', (a, c) => {
   const s = str(a[0], c);
-  return s instanceof FErr ? s : s.toUpperCase();
+  return s instanceof FErr ? s : upper(s);
 });
 def('LOWER', 1, 1, 'text', 'Converts text to lowercase.', (a, c) => {
   const s = str(a[0], c);
@@ -802,7 +849,7 @@ def('LOWER', 1, 1, 'text', 'Converts text to lowercase.', (a, c) => {
 });
 def('PROPER', 1, 1, 'text', 'Capitalizes the first letter in each word of a text value.', (a, c) => {
   const s = str(a[0], c);
-  return s instanceof FErr ? s : s.toLowerCase().replace(/(^|[^A-Za-zÀ-￿])([A-Za-zÀ-￿])/g, (_m, p, l) => p + l.toUpperCase());
+  return s instanceof FErr ? s : s.toLowerCase().replace(/(^|[^\p{L}\p{M}])(\p{L})/gu, (_m, p, l) => p + upper(l));
 });
 def('TRIM', 1, 1, 'text', 'Removes extra spaces from text.', (a, c) => {
   const s = str(a[0], c);
@@ -830,12 +877,14 @@ def('REPT', 2, 2, 'text, number_times', 'Repeats text a given number of times.',
 def('CHAR', 1, 1, 'number', 'Returns the character specified by the code number.', (a, c) => {
   const n = num(a[0], c);
   if (n instanceof FErr) return n;
-  return n < 1 || n > 255 ? E.VALUE : String.fromCharCode(Math.floor(n));
+  return n < 1 || n > 255 ? E.VALUE : n >= 128 && n < 160 ? WIN[Math.floor(n) - 128] : String.fromCharCode(Math.floor(n));
 });
 def('CODE', 1, 1, 'text', 'Returns a numeric code for the first character in a text string.', (a, c) => {
   const s = str(a[0], c);
   if (s instanceof FErr) return s;
-  return s.length ? s.charCodeAt(0) : E.VALUE;
+  if (!s) return E.VALUE;
+  const w = WIN.indexOf(s[0]);
+  return w >= 0 ? w + 128 : s.charCodeAt(0) < 256 ? s.charCodeAt(0) : 63; // ? for what Windows text cannot hold
 });
 def('VALUE', 1, 1, 'text', 'Converts a text argument to a number.', (a, c) => {
   const v = sv(a[0], c);
@@ -851,8 +900,8 @@ def('FIND', 2, 3, 'find_text, within_text, [start_num]', 'Finds one text value w
   const st = a[2] === undefined ? 1 : num(a[2], c);
   if (st instanceof FErr) return st;
   if (st < 1 || st > t.length + 1) return E.VALUE;
-  const i = t.indexOf(f, Math.floor(st) - 1);
-  return i < 0 ? E.VALUE : i + 1;
+  const i = t.indexOf(f, part(t, 0, Math.floor(st) - 1).length);
+  return i < 0 ? E.VALUE : chars(t.slice(0, i)).length + 1;
 });
 def('SEARCH', 2, 3, 'find_text, within_text, [start_num]', 'Finds one text value within another (not case-sensitive).', (a, c) => {
   const f = str(a[0], c);
@@ -862,9 +911,11 @@ def('SEARCH', 2, 3, 'find_text, within_text, [start_num]', 'Finds one text value
   const st = a[2] === undefined ? 1 : num(a[2], c);
   if (st instanceof FErr) return st;
   if (st < 1 || st > t.length + 1) return E.VALUE;
+  if (f === '' && t === '') return E.VALUE;
   const re = new RegExp(wildcardRe(f).source.slice(1, -1), 'i');
-  const m = re.exec(t.slice(Math.floor(st) - 1));
-  return m ? m.index + Math.floor(st) : E.VALUE;
+  const rest = part(t, Math.floor(st) - 1);
+  const m = re.exec(rest);
+  return m ? chars(rest.slice(0, m.index)).length + Math.floor(st) : E.VALUE;
 });
 def('SUBSTITUTE', 3, 4, 'text, old_text, new_text, [instance_num]', 'Substitutes new text for old text in a text string.', (a, c) => {
   const t = str(a[0], c);
@@ -875,8 +926,11 @@ def('SUBSTITUTE', 3, 4, 'text, old_text, new_text, [instance_num]', 'Substitutes
   if (n instanceof FErr) return n;
   if (o === '') return t;
   if (a[3] === undefined) return t.split(o).join(n);
-  const inst = num(a[3], c);
-  if (inst instanceof FErr) return inst;
+  const nth = sv(a[3], c);
+  if (typeof nth === 'boolean') return E.VALUE;
+  const inst = Math.trunc(toNum(nth) as number);
+  if (nth instanceof FErr) return nth;
+  if (!(inst >= 1)) return E.VALUE;
   let idx = -1;
   for (let i = 0; i < inst; i++) {
     idx = t.indexOf(o, idx + 1);
@@ -893,15 +947,18 @@ def('REPLACE', 4, 4, 'old_text, start_num, num_chars, new_text', 'Replaces chara
   if (s instanceof FErr) return s;
   if (l instanceof FErr) return l;
   if (n instanceof FErr) return n;
-  if (s < 1 || l < 0) return E.VALUE;
-  return t.slice(0, s - 1) + n + t.slice(s - 1 + l);
+  if (s < 1 || l < 0 || s > MAX_INT || l > MAX_INT) return E.VALUE;
+  const at = Math.floor(s) - 1;
+  return part(t, 0, at) + n + part(t, at + Math.floor(l));
 });
 def('TEXT', 2, 2, 'value, format_text', 'Formats a number and converts it to text.', (a, c) => {
   const v = sv(a[0], c);
   const f = str(a[1], c);
   if (v instanceof FErr) return v;
   if (f instanceof FErr) return f;
-  let val: Value = v;
+  if (typeof sv(a[1], c) === 'boolean') return E.VALUE;
+  if (f === '') return '';
+  let val: Value = v ?? 0;
   if (typeof v === 'string') {
     const n = toNum(v);
     if (!(n instanceof FErr)) val = n;
@@ -915,8 +972,14 @@ def('NUMBERVALUE', 1, 3, 'text, [decimal_separator], [group_separator]', 'Conver
   const grp = a[2] === undefined ? ',' : str(a[2], c);
   if (dec instanceof FErr) return dec;
   if (grp instanceof FErr) return grp;
-  const n = parseNumberText(s.replace(/\s/g, '').split(grp[0] ?? ',').join('').replace(dec[0] ?? '.', '.'));
-  return n ?? E.VALUE;
+  if (!dec || !grp) return E.VALUE;
+  const d = dec[0];
+  const g = a[2] === undefined && d === ',' ? '.' : grp[0];
+  const t = s.replace(/\s/g, '');
+  if (!t) return 0;
+  const [whole, ...rest] = t.split(d);
+  if (rest.length > 1 || rest[0]?.includes(g)) return E.VALUE;
+  return parseNumberText(whole.split(g).join('') + (rest.length ? '.' + rest[0] : '')) ?? E.VALUE;
 });
 
 // ---------- date & time ----------
@@ -933,8 +996,8 @@ def('DATE', 3, 3, 'year, month, day', 'Returns the serial number of a particular
   y = Math.floor(y);
   if (y < 0 || y > 9999) return E.NUM;
   if (y < 1900) y += 1900;
-  const s = ymdToSerial(y, Math.floor(m), Math.floor(d));
-  return s < 0 ? E.NUM : s;
+  const s = ymdToSerial(y, Math.floor(m), 1) + Math.floor(d) - 1;
+  return s < 0 || s > LAST_DATE ? E.NUM : s;
 });
 def('TIME', 3, 3, 'hour, minute, second', 'Returns the serial number of a particular time.', (a, c) => {
   const h = num(a[0], c);
@@ -943,14 +1006,16 @@ def('TIME', 3, 3, 'hour, minute, second', 'Returns the serial number of a partic
   if (h instanceof FErr) return h;
   if (m instanceof FErr) return m;
   if (s instanceof FErr) return s;
-  const t = (h * 3600 + m * 60 + s) / 86400;
+  if (Math.max(h, m, s) >= 32768) return E.NUM;
+  const t = (Math.trunc(h) * 3600 + Math.trunc(m) * 60 + Math.trunc(s)) / 86400;
   return t < 0 ? E.NUM : t - Math.floor(t);
 });
+export const LAST_DATE = 2958465; // 31 December 9999
 export function dateArg(a: Arg, c: Ctx): number | FErr {
   const v = sv(a, c);
   const n = toNum(v);
   if (n instanceof FErr) return n;
-  if (n < 0) return E.NUM;
+  if (n < 0 || n >= LAST_DATE + 1) return E.NUM;
   return n;
 }
 def('YEAR', 1, 1, 'serial_number', 'Converts a serial number to a year.', (a, c) => {
@@ -980,8 +1045,9 @@ def('SECOND', 1, 1, 'serial_number', 'Converts a serial number to a second.', (a
 def('WEEKDAY', 1, 2, 'serial_number, [return_type]', 'Converts a serial number to a day of the week.', (a, c) => {
   const n = dateArg(a[0], c);
   if (n instanceof FErr) return n;
-  const t = a[1] === undefined ? 1 : num(a[1], c);
-  if (t instanceof FErr) return t;
+  const k = a[1] === undefined ? 1 : num(a[1], c);
+  if (k instanceof FErr) return k;
+  const t = Math.trunc(k);
   const w = weekdayOf(n); // 0 = Sunday
   if (t === 1) return w + 1;
   if (t === 2) return ((w + 6) % 7) + 1;
@@ -1008,6 +1074,7 @@ def('DAYS', 2, 2, 'end_date, start_date', 'Returns the number of days between tw
   if (s instanceof FErr) return s;
   return Math.floor(e) - Math.floor(s);
 });
+const inDates = (d: number): number | FErr => (d < 1 || d > LAST_DATE ? E.NUM : d);
 def('EDATE', 2, 2, 'start_date, months', 'Returns the date that is the indicated number of months before or after the start date.', (a, c) => {
   const s = dateArg(a[0], c);
   const m = num(a[1], c);
@@ -1018,7 +1085,8 @@ def('EDATE', 2, 2, 'start_date, months', 'Returns the date that is the indicated
   const ny = Math.floor(total / 12);
   const nm = (total % 12) + 1;
   const dim = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
-  return ymdToSerial(ny, nm, Math.min(d, dim));
+  const r = ymdToSerial(ny, nm, Math.min(d, dim));
+  return r < 0 || r > LAST_DATE ? E.NUM : r;
 });
 def('EOMONTH', 2, 2, 'start_date, months', 'Returns the last day of the month before or after a specified number of months.', (a, c) => {
   const s = dateArg(a[0], c);
@@ -1027,7 +1095,7 @@ def('EOMONTH', 2, 2, 'start_date, months', 'Returns the last day of the month be
   if (m instanceof FErr) return m;
   const { y, m: mo } = serialToYmd(s);
   const total = y * 12 + (mo - 1) + Math.trunc(m);
-  return ymdToSerial(Math.floor(total / 12), (total % 12) + 2, 0);
+  return inDates(ymdToSerial(Math.floor(total / 12), (total % 12) + 1, new Date(Date.UTC(Math.floor(total / 12), (total % 12) + 1, 0)).getUTCDate()));
 });
 def('DATEDIF', 3, 3, 'start_date, end_date, unit', 'Calculates the difference between two dates.', (a, c) => {
   const s = dateArg(a[0], c);
@@ -1093,83 +1161,87 @@ function eqLookup(x: Value, v: Value, wild: boolean): boolean {
   return x === v;
 }
 
-/** Binary-ish approximate match for sorted data: index of largest value <= x (asc) or smallest >= x (desc). */
-function approxIndex(n: number, get: (i: number) => Value, x: Value, asc: boolean): number {
+/**
+ * Excel's search in sorted data: it halves the list, so on unsorted data the answer is whatever that finds.
+ * Cells of another type are skipped. Gives the index of the largest value <= x.
+ */
+function approxIndex(n: number, get: (i: number) => Value, x: Value): number {
+  const fits = (i: number) => {
+    const v = get(i);
+    return v !== null && typeof v === typeof x;
+  };
   let lo = 0;
   let hi = n - 1;
   let res = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const v = get(mid);
-    if (v === null || typeof v !== typeof x) {
-      // skip type mismatches: linear fallback
-      return linearApprox(n, get, x, asc);
+    let i = mid;
+    while (i <= hi && !fits(i)) i++;
+    if (i > hi) {
+      hi = mid - 1;
+      continue;
     }
-    const cmp = compareValues(v, x);
-    if (asc ? cmp <= 0 : cmp >= 0) {
-      res = mid;
-      lo = mid + 1;
+    const cmp = compareValues(get(i), x);
+    if (cmp === 0) {
+      while (i + 1 < n && fits(i + 1) && compareValues(get(i + 1), x) === 0) i++;
+      return i;
+    }
+    if (cmp < 0) {
+      res = i;
+      lo = i + 1;
     } else hi = mid - 1;
   }
   return res;
 }
-function linearApprox(n: number, get: (i: number) => Value, x: Value, asc: boolean): number {
+/** MATCH with -1: from the top while the values are still >= x. */
+function descIndex(n: number, get: (i: number) => Value, x: Value): number {
   let res = -1;
   for (let i = 0; i < n; i++) {
     const v = get(i);
     if (v === null || typeof v !== typeof x) continue;
     const cmp = compareValues(v, x);
-    if (asc ? cmp <= 0 : cmp >= 0) res = i;
-    else break;
+    if (cmp < 0) break;
+    res = i;
+    if (cmp === 0) break;
   }
   return res;
 }
 
-function lookupCore(
-  x: Value, n: number, get: (i: number) => Value, mode: 'exact' | 'approx' | 'approxDesc', wild = true,
-): number {
+function lookupCore(x: Value, n: number, get: (i: number) => Value, mode: 'exact' | 'approx' | 'approxDesc', wild = true): number {
   if (mode === 'exact') {
     for (let i = 0; i < n; i++) if (eqLookup(x, get(i), wild)) return i;
     return -1;
   }
-  return approxIndex(n, get, x, mode === 'approx');
+  return mode === 'approx' ? approxIndex(n, get, x) : descIndex(n, get, x);
 }
+/** What a lookup table cannot be: an error stays, text is #VALUE!, one plain value never matches. */
+const noTable = (a: Arg): FErr | null => (a instanceof FErr ? a : isRange(a) || isArr(a) ? null : typeof a === 'string' && toNum(a) instanceof FErr ? E.VALUE : E.NA);
 
-def('VLOOKUP', 3, 4, 'lookup_value, table_array, col_index_num, [range_lookup]', 'Looks for a value in the leftmost column of a table, and then returns a value in the same row from a column you specify.', (a, c) => {
-  const x = sv(a[0], c) ?? 0;
-  if (x instanceof FErr) return x;
-  const t = wantRange(a[1]);
-  const ci = num(a[2], c);
-  if (ci instanceof FErr) return ci;
-  const exact = a[3] !== undefined && toBool(sv(a[3], c)) === false;
-  const d = dimsOf(t);
-  if (ci < 1) return E.VALUE;
-  if (ci > d.cols) return E.REF;
-  const n = usedRows(t);
-  const i = lookupCore(x, n, (k) => cellAt(t, k, 0), exact ? 'exact' : 'approx');
-  if (i < 0) return E.NA;
-  const v = cellAt(t, i, Math.floor(ci) - 1);
-  return v === null ? 0 : v;
-});
-def('HLOOKUP', 3, 4, 'lookup_value, table_array, row_index_num, [range_lookup]', 'Looks in the top row of a table and returns the value in the same column from a row you specify.', (a, c) => {
-  const x = sv(a[0], c) ?? 0;
-  if (x instanceof FErr) return x;
-  const t = wantRange(a[1]);
-  const ri = num(a[2], c);
-  if (ri instanceof FErr) return ri;
-  const exact = a[3] !== undefined && toBool(sv(a[3], c)) === false;
-  const d = dimsOf(t);
-  if (ri < 1) return E.VALUE;
-  if (ri > d.rows) return E.REF;
-  const n = usedCols(t);
-  const i = lookupCore(x, n, (k) => cellAt(t, 0, k), exact ? 'exact' : 'approx');
-  if (i < 0) return E.NA;
-  const v = cellAt(t, Math.floor(ri) - 1, i);
-  return v === null ? 0 : v;
-});
+for (const [name, down] of [['VLOOKUP', true], ['HLOOKUP', false]] as [string, boolean][])
+  def(name, 3, 4, `lookup_value, table_array, ${down ? 'col' : 'row'}_index_num, [range_lookup]`, down
+    ? 'Looks for a value in the leftmost column of a table, and then returns a value in the same row from a column you specify.'
+    : 'Looks in the top row of a table and returns the value in the same column from a row you specify.', (a, c) => {
+    const x = sv(a[0], c) ?? 0;
+    if (x instanceof FErr) return x;
+    const bad = noTable(a[1]);
+    if (bad) return bad;
+    const t = wantRange(a[1]);
+    const k = num(a[2], c);
+    if (k instanceof FErr) return k;
+    const near = flag(a[3], c, true);
+    if (near instanceof FErr) return near;
+    if (k < 1) return E.VALUE;
+    const d = dimsOf(t);
+    const i = lookupCore(x, down ? usedRows(t) : usedCols(t), (j) => (down ? cellAt(t, j, 0) : cellAt(t, 0, j)), near ? 'approx' : 'exact');
+    if (i < 0) return E.NA;
+    if (Math.floor(k) > (down ? d.cols : d.rows)) return E.REF;
+    return (down ? cellAt(t, i, Math.floor(k) - 1) : cellAt(t, Math.floor(k) - 1, i)) ?? 0;
+  });
 def('MATCH', 2, 3, 'lookup_value, lookup_array, [match_type]', 'Returns the relative position of an item in an array.', (a, c) => {
   const x = sv(a[0], c) ?? 0;
   if (x instanceof FErr) return x;
+  const bad = noTable(a[1]);
+  if (bad) return bad;
   const t = wantRange(a[1]);
   const mt = a[2] === undefined ? 1 : num(a[2], c);
   if (mt instanceof FErr) return mt;
@@ -1181,33 +1253,59 @@ def('MATCH', 2, 3, 'lookup_value, lookup_array, [match_type]', 'Returns the rela
   const i = lookupCore(x, n, get, mt === 0 ? 'exact' : mt > 0 ? 'approx' : 'approxDesc');
   return i < 0 ? E.NA : i + 1;
 });
-def('XMATCH', 2, 4, 'lookup_value, lookup_array, [match_mode], [search_mode]', 'Returns the relative position of an item in an array or range.', (a, c) => {
-  const x = sv(a[0], c) ?? 0;
-  if (x instanceof FErr) return x;
-  const t = wantRange(a[1]);
-  const mm = a[2] === undefined ? 0 : num(a[2], c);
-  const sm = a[3] === undefined ? 1 : num(a[3], c);
+/** Shared by XMATCH and XLOOKUP: where x is in a row or column, or -1. An empty value finds an empty cell. */
+function xPlace(x: Value, a: Arg, mode: Arg | undefined, order: Arg | undefined, c: Ctx): { i: number; vertical: boolean; size: number } | FErr {
+  if (a instanceof FErr) return a;
+  if (a === null) return E.VALUE;
+  const t = wantRange(a);
+  const mm = mode === undefined || mode === null ? 0 : num(mode, c);
+  const sm = order === undefined || order === null ? 1 : num(order, c);
   if (mm instanceof FErr) return mm;
   if (sm instanceof FErr) return sm;
   const d = dimsOf(t);
+  if ((d.rows !== 1 && d.cols !== 1) || ![-1, 0, 1, 2].includes(Math.trunc(mm)) || ![1, -1, 2, -2].includes(Math.trunc(sm))) return E.VALUE;
   const vertical = d.cols === 1;
-  const n = vertical ? usedRows(t) : usedCols(t);
+  const size = vertical ? d.rows : d.cols;
+  const used = vertical ? usedRows(t) : usedCols(t);
   const get = (k: number) => (vertical ? cellAt(t, k, 0) : cellAt(t, 0, k));
-  const i = xFind(x, n, get, mm, sm);
-  return i < 0 ? E.NA : i + 1;
+  return { i: xFind(x, x === null ? Math.min(size, used + 1) : used, get, Math.trunc(mm), Math.trunc(sm)), vertical, size };
+}
+def('XMATCH', 2, 4, 'lookup_value, lookup_array, [match_mode], [search_mode]', 'Returns the relative position of an item in an array or range.', (a, c) => {
+  const x = sv(a[0], c);
+  if (x instanceof FErr) return x;
+  const p = xPlace(x, a[1], a[2], a[3], c);
+  return p instanceof FErr ? p : p.i < 0 ? E.NA : p.i + 1;
 });
 function xFind(x: Value, n: number, get: (i: number) => Value, mm: number, sm: number): number {
+  if (Math.abs(sm) === 2 && mm !== 2) {
+    // sorted data: halve it
+    let lo = 0;
+    let hi = n - 1;
+    let below = -1;
+    let above = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const cmp = compareValues(get(mid), x);
+      if (cmp === 0) return mid;
+      if (cmp < 0) below = mid;
+      else above = mid;
+      if (cmp < 0 === sm > 0) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return mm === -1 ? below : mm === 1 ? above : -1;
+  }
   const idx = (k: number) => (sm === -1 ? n - 1 - k : k);
   if (mm === 0 || mm === 2) {
     for (let k = 0; k < n; k++) {
       const i = idx(k);
-      if (eqLookup(x, get(i), mm === 2)) return i;
+      if (x === null ? get(i) === null : eqLookup(x, get(i), mm === 2)) return i;
     }
     return -1;
   }
   // nearest match
   let best = -1;
-  for (let i = 0; i < n; i++) {
+  for (let k = 0; k < n; k++) {
+    const i = idx(k);
     const v = get(i);
     if (v === null || typeof v !== typeof x) continue;
     const cmp = compareValues(v, x);
@@ -1218,75 +1316,70 @@ function xFind(x: Value, n: number, get: (i: number) => Value, mm: number, sm: n
   return best;
 }
 def('XLOOKUP', 3, 6, 'lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode]', 'Searches a range or an array and returns an item corresponding to the first match found.', (a, c) => {
-  const x = sv(a[0], c) ?? 0;
-  if (x instanceof FErr) return x;
-  const la = wantRange(a[1]);
-  const ra = wantRange(a[2]);
-  const mm = a[4] === undefined ? 0 : num(a[4], c);
-  const sm = a[5] === undefined ? 1 : num(a[5], c);
-  if (mm instanceof FErr) return mm;
-  if (sm instanceof FErr) return sm;
-  const d = dimsOf(la);
-  if (d.rows !== 1 && d.cols !== 1) return E.VALUE;
-  const vertical = d.cols === 1;
-  const n = vertical ? usedRows(la) : usedCols(la);
-  const get = (k: number) => (vertical ? cellAt(la, k, 0) : cellAt(la, 0, k));
-  const i = xFind(x, n, get, mm, sm);
-  if (i < 0) return a[3] !== undefined ? a[3] : E.NA;
-  const rd = dimsOf(ra);
-  if (vertical) {
-    if (rd.rows !== d.rows) return E.VALUE;
-    if (rd.cols === 1) {
-      const v = cellAt(ra, i, 0);
-      return v === null ? 0 : v;
-    }
-    const row: Value[] = [];
-    for (let k = 0; k < rd.cols; k++) row.push(cellAt(ra, i, k));
-    return { k: 'arr', rows: [row] };
-  }
-  if (rd.cols !== d.cols) return E.VALUE;
-  if (rd.rows === 1) {
-    const v = cellAt(ra, 0, i);
-    return v === null ? 0 : v;
-  }
-  const col: Value[][] = [];
-  for (let k = 0; k < rd.rows; k++) col.push([cellAt(ra, k, i)]);
-  return { k: 'arr', rows: col };
-});
-def('LOOKUP', 2, 3, 'lookup_value, lookup_vector, [result_vector]', 'Looks up a value in a vector.', (a, c) => {
   const x = sv(a[0], c);
   if (x instanceof FErr) return x;
+  const p = xPlace(x, a[1], a[4], a[5], c);
+  if (p instanceof FErr) return p;
+  if (a[2] instanceof FErr) return a[2];
+  const ra = wantRange(a[2]);
+  const rd = dimsOf(ra);
+  const fits = (p.vertical ? rd.rows : rd.cols) === p.size;
+  if (!fits && (p.i >= 0 || p.size > 1)) return E.VALUE;
+  if (p.i < 0) return a[3] !== undefined ? a[3] : E.NA;
+  if (isRange(a[2])) {
+    // a reference, so A1:XLOOKUP(...) works
+    const r = a[2];
+    const at = p.vertical ? { r1: r.r1 + p.i, r2: r.r1 + p.i } : { c1: r.c1 + p.i, c2: r.c1 + p.i };
+    return { ...r, ...at };
+  }
+  const m = ra as Value[][];
+  return p.vertical ? { k: 'arr', rows: [m[p.i]] } : { k: 'arr', rows: m.map((row) => [row[p.i]]) };
+});
+def('LOOKUP', 2, 3, 'lookup_value, lookup_vector, [result_vector]', 'Looks up a value in a vector.', (a, c) => {
+  const x = sv(a[0], c) ?? 0;
+  if (x instanceof FErr) return x;
+  if (a[1] instanceof FErr) return a[1];
+  if (a[1] === null || a[2] === null) return E.VALUE;
   const t = wantRange(a[1]);
   const d = dimsOf(t);
   const vert = d.cols === 1 || (d.rows > 1 && d.rows >= d.cols);
   const n = vert ? usedRows(t) : usedCols(t);
-  const get = (k: number) => (vert ? cellAt(t, k, 0) : cellAt(t, 0, k));
-  const i = approxIndex(n, get, x, true);
+  const i = approxIndex(n, (k) => (vert ? cellAt(t, k, 0) : cellAt(t, 0, k)), x);
+  const rv = a[2];
+  if (rv instanceof FErr) return rv;
   if (i < 0) return E.NA;
-  const rv = a[2] === undefined ? t : wantRange(a[2]);
-  const rd = dimsOf(rv);
   // without a result vector the answer comes from the table's last column (or row)
-  const v = a[2] === undefined ? (vert ? cellAt(t, i, d.cols - 1) : cellAt(t, d.rows - 1, i)) : rd.cols === 1 ? cellAt(rv, i, 0) : cellAt(rv, 0, i);
-  return v === null ? 0 : v;
+  if (rv === undefined) return (vert ? cellAt(t, i, d.cols - 1) : cellAt(t, d.rows - 1, i)) ?? 0;
+  const rt = wantRange(rv);
+  const rd = dimsOf(rt);
+  if (rd.rows > 1 && rd.cols > 1) return E.NA;
+  const across = rd.rows === 1; // a single cell runs on to the right
+  if (!isRange(rv) && i >= (across ? rd.cols : rd.rows)) return E.NA;
+  return (across ? cellAt(rt, 0, i) : cellAt(rt, i, 0)) ?? 0;
 });
-def('INDEX', 2, 3, 'array, row_num, [column_num]', 'Returns a value or the reference to a value from within a table or range.', (a, c) => {
-  const src = a[0];
+def('INDEX', 2, 4, 'array, row_num, [column_num], [area_num]', 'Returns a value or the reference to a value from within a table or range.', (a, c) => {
+  let src = a[0];
+  if (src instanceof FErr) return src;
+  if (src === null) return E.VALUE;
   const rn = num(a[1], c);
   if (rn instanceof FErr) return rn;
   const cn = a[2] === undefined ? null : num(a[2], c);
   if (cn instanceof FErr) return cn;
+  const area = a[3] === undefined || a[3] === null ? 1 : num(a[3], c);
+  if (area instanceof FErr) return area;
+  if (area < 1) return E.VALUE;
+  if (isArr(src) && src.areas) src = src.areas[Math.trunc(area) - 1] ?? E.REF;
+  else if (area >= 2) return E.REF;
+  if (src instanceof FErr) return src;
   const m = isRange(src) ? null : toMatrix(src);
   const rows = isRange(src) ? src.r2 - src.r1 + 1 : m!.length;
   const cols = isRange(src) ? src.c2 - src.c1 + 1 : m![0].length;
-  let r = Math.floor(rn);
-  let cc: number;
-  if (cn === null) {
-    if (rows === 1 && cols > 1) {
-      cc = r;
-      r = 1;
-    } else cc = cols === 1 ? 1 : 0;
-  } else cc = Math.floor(cn);
-  if (r < 0 || cc < 0 || r > rows || cc > cols) return E.REF;
+  let r = Math.trunc(rn);
+  let cc = cn === null ? 1 : Math.trunc(cn);
+  if (cn === null && rows === 1 && cols > 1) [r, cc] = [1, r];
+  else if (cn === null && cols > 1) return r < 0 ? E.VALUE : r === 0 ? src : E.REF; // a table needs the column too
+  if (r < 0 || cc < 0) return E.VALUE;
+  if (r > rows || cc > cols) return E.REF;
   if (isRange(src)) {
     const r1 = r === 0 ? src.r1 : src.r1 + r - 1;
     const r2 = r === 0 ? src.r2 : r1;
@@ -1301,29 +1394,60 @@ def('INDEX', 2, 3, 'array, row_num, [column_num]', 'Returns a value or the refer
 });
 def('ROWS', 1, 1, 'array', 'Returns the number of rows in a reference.', (a) => {
   if (isRange(a[0])) return a[0].r2 - a[0].r1 + 1;
+  if (a[0] instanceof FErr) return a[0];
   return toMatrix(a[0]).length;
 });
 def('COLUMNS', 1, 1, 'array', 'Returns the number of columns in a reference.', (a) => {
   if (isRange(a[0])) return a[0].c2 - a[0].c1 + 1;
+  if (a[0] instanceof FErr) return a[0];
   return toMatrix(a[0])[0].length;
 });
-lazy('ROW', 0, 1, '[reference]', 'Returns the row number of a reference.', (a, c) => {
-  if (!a.length) return c.row + 1;
-  const n = a[0];
-  if (n.k === 'ref') return n.a.r + 1;
-  if (n.k === 'range') return Math.min(n.a.r, n.b.r) + 1;
-  return E.VALUE;
+for (const [name, row] of [['ROW', true], ['COLUMN', false]] as [string, boolean][])
+  lazy(name, 0, 1, '[reference]', `Returns the ${row ? 'row' : 'column'} number of a reference.`, (a, c, ev) => {
+    if (!a.length) return (row ? c.row : c.col) + 1;
+    const r = ev(a[0]);
+    if (r instanceof FErr) return r;
+    if (!isRange(r)) return E.VALUE;
+    const from = (row ? r.r1 : r.c1) + 1;
+    const n = row ? r.r2 - r.r1 + 1 : r.c2 - r.c1 + 1;
+    if (n === 1 || n === MAX_ROWS) return from; // one number per row: {1;2;3} for ROW(A1:A3)
+    const list = Array.from({ length: n }, (_, i) => from + i);
+    return { k: 'arr', rows: row ? list.map((v) => [v]) : [list] };
+  });
+
+// ---------- operators between references ----------
+
+def('AREAS', 1, 1, 'reference', 'Returns the number of areas in a reference.', (a) => (isArr(a[0]) ? a[0].areas?.length ?? E.VALUE : isRange(a[0]) ? 1 : a[0] instanceof FErr ? a[0] : E.VALUE));
+/** A1:INDEX(...): from the first reference to the last one. */
+def('_RANGE', 2, 2, '', '', (a) => {
+  const [x, y] = a;
+  if (x instanceof FErr) return x;
+  if (y instanceof FErr) return y;
+  if (!isRange(x) || !isRange(y) || x.sheet !== y.sheet) return E.VALUE;
+  return { k: 'rng', sheet: x.sheet, r1: Math.min(x.r1, y.r1), c1: Math.min(x.c1, y.c1), r2: Math.max(x.r2, y.r2), c2: Math.max(x.c2, y.c2) };
+}, { volatile: true });
+FUNCS.get('_RANGE')!.dynamic = true;
+/** A1:B5 B2:C9: the cells in both. */
+def('_ISECT', 2, 2, '', '', (a) => {
+  const [x, y] = a;
+  if (x instanceof FErr) return x;
+  if (y instanceof FErr) return y;
+  if (!isRange(x) || !isRange(y) || x.sheet !== y.sheet) return E.VALUE;
+  const r: RangeVal = { k: 'rng', sheet: x.sheet, r1: Math.max(x.r1, y.r1), c1: Math.max(x.c1, y.c1), r2: Math.min(x.r2, y.r2), c2: Math.min(x.c2, y.c2) };
+  return r.r1 > r.r2 || r.c1 > r.c2 ? E.NULL : r;
 });
-lazy('COLUMN', 0, 1, '[reference]', 'Returns the column number of a reference.', (a, c) => {
-  if (!a.length) return c.col + 1;
-  const n = a[0];
-  if (n.k === 'ref') return n.a.c + 1;
-  if (n.k === 'range') return Math.min(n.a.c, n.b.c) + 1;
-  return E.VALUE;
+/** (A1:A2,D1:D2): both. */
+def('_UNION', 2, INF, '', '', (a) => {
+  const areas: RangeVal[] = [];
+  const rows: Value[][] = [];
+  for (const x of a) {
+    if (x instanceof FErr) return x;
+    const list = isRange(x) ? [x] : isArr(x) ? x.areas : undefined;
+    if (!list) return E.VALUE;
+    for (const r of list) {
+      areas.push(r);
+      forEachCell(r, (v) => { rows.push([v]); });
+    }
+  }
+  return { k: 'arr', rows: rows.length ? rows : [[null]], areas };
 });
-void evalNode;
-void fl;
-void MAX_COLS;
-void MAX_ROWS;
-void monthIndex;
-void numToStr;

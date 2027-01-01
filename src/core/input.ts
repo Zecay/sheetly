@@ -1,6 +1,8 @@
 // Turning typed text into cell content, and cell content back into editable text.
-import { FErr, E, Value, errFromCode, ymdToSerial } from './values';
-import { monthIndex, parseNumberText, parseDateText, numToStr, validDay } from './eval';
+import { FErr, E, Value, errFromCode } from './values';
+import { FUNCS, numToStr } from './eval';
+import { Node, parseFormula } from './parser';
+import { readTyped } from './typed';
 import { isDateFormat, formatValue } from './numfmt';
 import type { Cell, CellStyle } from './model';
 
@@ -15,68 +17,35 @@ export function parseInput(text: string, existingFmt?: string): Parsed {
   if (existingFmt === '@') return { v: text.startsWith("'") ? text : text };
   if (text.startsWith("'")) return { v: text.slice(1) };
   if (text.startsWith('=') && text.length > 1) return { v: null, f: text.slice(1) };
-  const t = text.trim();
-  if (t === '') return { v: text };
-  const up = t.toUpperCase();
+  const up = text.toUpperCase();
   if (up === 'TRUE') return { v: true };
   if (up === 'FALSE') return { v: false };
-  if (t.startsWith('#')) {
-    const e = errFromCode(t);
+  if (text.startsWith('#')) {
+    const e = errFromCode(text.trim());
     if (e) return { v: e };
   }
-  // percent
-  let m = /^([-+]?)(\d[\d,]*\.?\d*|\.\d+)\s*%$/.exec(t);
-  if (m) {
-    const n = parseNumberText(t);
-    if (n !== null) {
-      const dec = (m[2].split('.')[1] ?? '').length;
-      return { v: n, fmt: dec ? '0.' + '0'.repeat(dec) + '%' : '0%' };
+  const n = readTyped(text);
+  if (n) return { v: n.v, ...(n.fmt ? { fmt: n.fmt } : {}) };
+  // +A1*2 and -SUM(A1:A3) start a formula too, but +1-555-1234 stays a phone number (Excel would subtract)
+  if (/^[-+]/.test(text) && /\d/.test(text) && /^[-+]+\s*[\d.(A-Za-z$']/.test(text)) {
+    try {
+      if (/[A-Za-z]/.test(text) && calculates(parseFormula(text))) return { v: null, f: text };
+    } catch {
+      // ordinary text
     }
   }
-  // currency
-  m = /^([-+]?)\$\s*([\d,]+\.?\d*|\.\d+)$/.exec(t) || /^\(\$\s*([\d,]+\.?\d*)\)$/.exec(t);
-  if (m) {
-    const n = parseNumberText(t.replace(/^\(\$\s*/, '(').replace(/^([-+]?)\$\s*/, '$1'));
-    if (n !== null) {
-      const dec = ((m[2] ?? m[1]).split('.')[1] ?? '').length;
-      return { v: n, fmt: dec > 0 ? '"$"#,##0.' + '0'.repeat(dec) : '"$"#,##0' };
-    }
-  }
-  const n = parseNumberText(t);
-  if (n !== null) {
-    if (t.includes(',')) {
-      const dec = (t.split('.')[1] ?? '').length;
-      return { v: n, fmt: dec ? '#,##0.' + '0'.repeat(dec) : '#,##0' };
-    }
-    return { v: n };
-  }
-  // dates and times
-  const d = parseDateText(t);
-  if (d !== null) {
-    const hasDate = /[\/-]|\b[A-Za-z]{3,}\b/.test(t) && !/^\d{1,2}:\d{2}/.test(t);
-    const hasTime = /\d:\d{2}/.test(t);
-    let fmt: string;
-    if (hasDate && hasTime) fmt = 'm/d/yyyy h:mm';
-    else if (hasDate) fmt = /^\d{4}-/.test(t) ? 'yyyy-mm-dd' : /[A-Za-z]/.test(t) ? 'd-mmm-yy' : 'm/d/yyyy';
-    else if (/AM|PM|A|P$/i.test(t)) fmt = 'h:mm AM/PM';
-    else fmt = /\d:\d{2}:\d{2}/.test(t) ? 'h:mm:ss' : 'h:mm';
-    return { v: d, fmt };
-  }
-  // fraction: 1 1/2 or 0 1/2
-  m = /^([-+]?)(\d+)\s+(\d+)\/(\d+)$/.exec(t);
-  if (m && +m[4] > 0) return { v: (m[1] === '-' ? -1 : 1) * (+m[2] + +m[3] / +m[4]), fmt: m[4].length > 1 ? '# ??/??' : '# ?/?' };
-  // a day without its year: 1/5, Jan 5, 5-Jan
-  const thisYear = new Date().getFullYear();
-  let mo = 0;
-  let dd = 0;
-  if ((m = /^(\d{1,2})\/(\d{1,2})$/.exec(t))) [mo, dd] = [+m[1], +m[2]];
-  else if ((m = /^([A-Za-z]{3,9})[\s-](\d{1,2})$/.exec(t))) [mo, dd] = [monthIndex(m[1]) + 1, +m[2]];
-  else if ((m = /^(\d{1,2})[\s-]([A-Za-z]{3,9})$/.exec(t))) [mo, dd] = [monthIndex(m[2]) + 1, +m[1]];
-  if (mo && validDay(thisYear, mo, dd)) return { v: ymdToSerial(thisYear, mo, dd), fmt: 'd-mmm' };
-  // a month: Jan 2024
-  m = /^([A-Za-z]{3,9})[\s-](\d{4})$/.exec(t);
-  if (m && monthIndex(m[1]) >= 0 && +m[2] >= 1900) return { v: ymdToSerial(+m[2], monthIndex(m[1]) + 1, 1), fmt: 'mmm-yy' };
   return { v: text };
+}
+
+/** True when a formula without "=" is clearly one: it uses only numbers, cells and known functions. */
+function calculates(n: Node): boolean {
+  switch (n.k) {
+    case 'num': case 'ref': case 'range': return true;
+    case 'un': case 'pct': return calculates(n.x);
+    case 'bin': return calculates(n.l) && calculates(n.r);
+    case 'call': return FUNCS.has(n.name);
+    default: return false;
+  }
 }
 
 /** Text shown in the formula bar / cell editor. */

@@ -1,7 +1,8 @@
 // Formula evaluator: AST -> value. Ranges are lazy RangeVal objects.
 import { MAX_COLS, MAX_ROWS, cellKey } from './addr';
-import type { Node } from './parser';
-import { E, FErr, Value, isErr, ymdToSerial } from './values';
+import type { Node, SRef } from './parser';
+import { readDate, readNumber } from './typed';
+import { E, FErr, Value, compareText, isErr } from './values';
 
 export interface CellLike {
   v: Value;
@@ -17,11 +18,14 @@ export interface NameDef {
   name: string;
   refers: string; // formula text, no "="
   scope?: number; // sheet id for a sheet-scoped name; undefined = workbook scope
+  hidden?: boolean; // kept from a file, not listed
 }
 export interface WbLike {
   sheetByName(name: string): SheetLike | undefined;
   getName(name: string, sheet?: { id: number }): NameDef | undefined;
   nameAst(def: NameDef): Node | null;
+  /** The cells a table reference stands for, or null when there is no such table. */
+  tableNode?(ref: SRef, sheet: { id: number }, r: number, c: number): Node | null;
   /** Size of the array spilled from a cell, if any. */
   spillSize?(sheet: SheetLike, r: number, c: number): { rows: number; cols: number } | undefined;
 }
@@ -37,6 +41,7 @@ export interface RangeVal {
 export interface ArrVal {
   k: 'arr';
   rows: Value[][];
+  areas?: RangeVal[]; // a union such as (A1:A2,D1:D2); rows then lists its filled cells
 }
 export type Arg = Value | RangeVal | ArrVal;
 
@@ -60,6 +65,9 @@ export function getCellValue(sheet: SheetLike, r: number, c: number): Value {
   const cell = sheet.cells.get(cellKey(r, c));
   return cell ? cell.v : null;
 }
+
+/** The operators between references: A1:INDEX(...), A1:B5 B2:C9 and (A1:A2,D1:D2). */
+export const REF_OPS = new Set(['_RANGE', '_ISECT', '_UNION']);
 
 export function rangeDims(r: RangeVal): { rows: number; cols: number } {
   return { rows: r.r2 - r.r1 + 1, cols: r.c2 - r.c1 + 1 };
@@ -123,89 +131,9 @@ export function toMatrix(a: Arg): Value[][] {
 
 // ---------------- coercion ----------------
 
-const NUM_TEXT = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
-
-export function parseNumberText(s: string): number | null {
-  if (NUM_TEXT.test(s)) return parseFloat(s);
-  const t = s.trim();
-  let m = /^([-+]?)\$?\s*([\d,]+(?:\.\d*)?|\.\d+)\s*(%?)$/.exec(t);
-  if (m && /\d/.test(m[2])) {
-    const body = m[2];
-    if (body.includes(',') && !/^\d{1,3}(,\d{3})+(\.\d*)?$/.test(body)) return null;
-    let n = parseFloat(body.replace(/,/g, ''));
-    if (m[3]) n /= 100;
-    return m[1] === '-' ? -n : n;
-  }
-  m = /^\(\$?([\d,]+(?:\.\d*)?)\)$/.exec(t);
-  if (m) return -parseFloat(m[1].replace(/,/g, ''));
-  return null;
-}
-
-/** A real calendar day (so 2/30 stays text), allowing Excel's 2/29/1900. */
-export function validDay(y: number, m: number, d: number): boolean {
-  if (m < 1 || m > 12 || d < 1) return false;
-  return d <= (y === 1900 && m === 2 ? 29 : new Date(Date.UTC(y, m, 0)).getUTCDate());
-}
-
-/** Parse date/time text (m/d/yyyy, yyyy-mm-dd, h:mm[:ss] [AM/PM]) to a serial, or null. */
-export function parseDateText(s: string): number | null {
-  const t = s.trim();
-  let date: number | null = null;
-  let rest = t;
-  let m = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+(.*))?$/.exec(t);
-  if (m) {
-    let y = parseInt(m[3], 10);
-    if (m[3].length <= 2) y += y < 30 ? 2000 : 1900;
-    const mo = parseInt(m[1], 10);
-    const d = parseInt(m[2], 10);
-    if (!validDay(y, mo, d)) return null;
-    date = ymdToSerial(y, mo, d);
-    rest = m[4] ?? '';
-  } else if ((m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(.*))?$/.exec(t))) {
-    const mo = parseInt(m[2], 10);
-    const d = parseInt(m[3], 10);
-    if (!validDay(parseInt(m[1], 10), mo, d)) return null;
-    date = ymdToSerial(parseInt(m[1], 10), mo, d);
-    rest = m[4] ?? '';
-  } else if ((m = /^(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})(?:\s+(.*))?$/.exec(t))) {
-    const mi = monthIndex(m[2]);
-    if (mi < 0) return null;
-    let y = parseInt(m[3], 10);
-    if (m[3].length <= 2) y += y < 30 ? 2000 : 1900;
-    if (!validDay(y, mi + 1, parseInt(m[1], 10))) return null;
-    date = ymdToSerial(y, mi + 1, parseInt(m[1], 10));
-    rest = m[4] ?? '';
-  } else if ((m = /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})(?:\s+(.*))?$/.exec(t))) {
-    const mi = monthIndex(m[1]);
-    if (mi < 0) return null;
-    if (!validDay(parseInt(m[3], 10), mi + 1, parseInt(m[2], 10))) return null;
-    date = ymdToSerial(parseInt(m[3], 10), mi + 1, parseInt(m[2], 10));
-    rest = m[4] ?? '';
-  }
-  let time: number | null = null;
-  if (rest) {
-    const tm = /^(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?\s*(AM|PM|A|P)?$/i.exec(rest.trim());
-    if (!tm) return null;
-    let h = parseInt(tm[1], 10);
-    const mi = parseInt(tm[2], 10);
-    const sec = tm[3] ? parseFloat(tm[3]) : 0;
-    if (tm[4]) {
-      const pm = tm[4].toUpperCase().startsWith('P');
-      if (h < 1 || h > 12) return null;
-      if (pm && h < 12) h += 12;
-      if (!pm && h === 12) h = 0;
-    }
-    if (h > 23 || mi > 59 || sec >= 60) return null;
-    time = (h * 3600 + mi * 60 + sec) / 86400;
-  }
-  if (date === null && time === null) return null;
-  return (date ?? 0) + (time ?? 0);
-}
-
-const MONTH_ABBR = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-export function monthIndex(s: string): number {
-  return MONTH_ABBR.indexOf(s.slice(0, 3).toLowerCase());
-}
+export const parseNumberText = (s: string): number | null => readNumber(s)?.v ?? null;
+/** Parse date/time text to a serial, or null. */
+export const parseDateText = (s: string): number | null => readDate(s)?.v ?? null;
 
 export function toNum(v: Value): number | FErr {
   if (v === null) return 0;
@@ -228,13 +156,14 @@ export function toStr(v: Value): string | FErr {
 }
 
 export function numToStr(n: number): string {
-  if (Number.isInteger(n) && Math.abs(n) < 1e15) return String(n);
-  let s = parseFloat(n.toPrecision(15)).toString();
-  if (s.includes('e')) {
-    const [m, e] = s.split('e');
-    s = m + 'E' + (e[0] === '-' ? '-' : '+') + e.replace(/^[+-]/, '').padStart(2, '0');
-  }
-  return s;
+  if (!Number.isFinite(n) || (Number.isInteger(n) && Math.abs(n) < 1e15)) return String(n);
+  const [m, exp] = parseFloat(n.toPrecision(15)).toExponential().split('e');
+  const e = Number(exp);
+  const sign = m[0] === '-' ? '-' : '';
+  const digits = m.replace(/[-.]/g, '');
+  const plain = e < 0 ? '0.' + '0'.repeat(-e - 1) + digits : digits.length <= e + 1 ? digits.padEnd(e + 1, '0') : digits.slice(0, e + 1) + '.' + digits.slice(e + 1);
+  if (plain.length <= 20) return sign + plain; // Excel writes up to 20 characters before it uses E
+  return `${m}E${e < 0 ? '-' : '+'}${String(Math.abs(e)).padStart(2, '0')}`;
 }
 
 export function toBool(v: Value): boolean | FErr {
@@ -285,9 +214,7 @@ export function compareValues(a: Value, b: Value): number {
     return a < y ? -1 : 1;
   }
   if (typeof a === 'string') {
-    const x = a.toLowerCase();
-    const y = (b as string).toLowerCase();
-    return x < y ? -1 : x > y ? 1 : 0;
+    return compareText(a, b as string);
   }
   return (a === b ? 0 : a ? 1 : -1);
 }
@@ -309,6 +236,8 @@ export interface FuncDef {
   noScalar?: boolean; // arguments are passed through as ranges/arrays
   /** Arguments that take one value; given a range or array there, the function runs once per element. */
   lift?: 'all' | number[];
+  /** As above, but only for arrays: a range there is #VALUE!. */
+  liftArrays?: boolean;
   /** Reads cells its formula text does not mention (INDIRECT, OFFSET). */
   dynamic?: boolean;
   /** Returns an array that spills. */
@@ -357,10 +286,17 @@ export function evalNode(n: Node, ctx: Ctx, depth = 0): Arg {
       const bound = ctx.vars?.get(n.name.toLowerCase());
       if (bound !== undefined) return bound;
       const def = ctx.wb.getName(n.name, ctx.sheet);
-      if (!def) return E.NAME;
+      if (!def) {
+        const t = ctx.wb.tableNode?.({ table: n.name, items: [] }, ctx.sheet, ctx.row, ctx.col);
+        return t ? evalNode(t, ctx, depth + 1) : E.NAME;
+      }
       const ast = ctx.wb.nameAst(def);
       if (!ast) return E.NAME;
       return evalNode(ast, ctx, depth + 1);
+    }
+    case 'sref': {
+      const t = ctx.wb.tableNode?.(n.ref, ctx.sheet, ctx.row, ctx.col);
+      return t ? evalNode(t, ctx, depth + 1) : E.REF;
     }
     case 'un': {
       const x = evalNode(n.x, ctx, depth + 1);
@@ -406,7 +342,7 @@ export function evalNode(n: Node, ctx: Ctx, depth = 0): Arg {
       if (single && !def.lift) ctx = { ...ctx, single: false };
       if (def.lazy) return def.lazy(n.args, ctx, (x) => evalArg(x, ctx, depth + 1));
       const args = n.args.map((a) => evalArg(a, ctx, depth + 1));
-      return (def.lift && !single && liftCall(def, args, ctx)) ?? def.fn!(args, ctx);
+      return (def.lift && !single ? liftCall(def, args, ctx) : null) ?? def.fn!(args, ctx);
     }
   }
 }
@@ -418,6 +354,7 @@ export function evalArg(n: Node, ctx: Ctx, depth = 0): Arg {
     const def = ctx.wb.getName(n.name, ctx.sheet);
     ref = def ? ctx.wb.nameAst(def) : null;
   }
+  if (ref?.k === 'sref') ref = ctx.wb.tableNode?.(ref.ref, ctx.sheet, ctx.row, ctx.col) ?? null;
   if (ref?.k === 'ref') {
     const sh = resolveSheet(ctx, ref.sheet);
     if (!sh) return E.REF;
@@ -426,7 +363,9 @@ export function evalArg(n: Node, ctx: Ctx, depth = 0): Arg {
   return evalNode(n, ctx, depth);
 }
 
-const MAX_ARRAY = 1_000_000;
+const MAX_ARRAY = 1_000_000; // cells a result may fill
+const MAX_WORK = 4_000_000; // cells an array inside a formula may have
+const MAX_SHAPE = 32_000_000; // the same when nearly all of its rows are one shared empty row
 const isWhole = (r: RangeVal) => (r.r1 === 0 && r.r2 === MAX_ROWS - 1) || (r.c1 === 0 && r.c2 === MAX_COLS - 1);
 
 /** True for a range or array of several cells. Whole columns and rows keep meaning "the cell in my row". */
@@ -441,15 +380,16 @@ export function mapArrays(args: Arg[], lifted: boolean[], f: (args: Arg[]) => Va
   let cols = 1;
   const mats = args.map((a, i) => {
     if (!lifted[i]) return null;
-    if (isRange(a) && (a.r2 - a.r1 + 1) * (a.c2 - a.c1 + 1) > MAX_ARRAY) return null;
+    if (isRange(a) && (a.r2 - a.r1 + 1) * (a.c2 - a.c1 + 1) > MAX_WORK) return null;
     const m = toMatrixFull(a);
     rows = Math.max(rows, m.length);
     cols = Math.max(cols, m[0]?.length ?? 1);
     return m;
   });
-  if (rows * cols > MAX_ARRAY || mats.some((m, i) => lifted[i] && !m)) return E.VALUE;
-  const out: Value[][] = [];
-  for (let r = 0; r < rows; r++) {
+  if (rows * cols > MAX_WORK || mats.some((m, i) => lifted[i] && !m)) return E.VALUE;
+  // a function that goes through a huge array again for each of a million cells would never end
+  if (args.some((a, i) => !lifted[i] && isArr(a) && rows * cols * a.rows.length * (a.rows[0]?.length ?? 0) > 1e11)) return E.VALUE;
+  const out = mapRows(rows, mats, (r) => {
     const row: Value[] = [];
     for (let c = 0; c < cols; c++) {
       let miss = false;
@@ -462,29 +402,30 @@ export function mapArrays(args: Arg[], lifted: boolean[], f: (args: Arg[]) => Va
       });
       row.push(miss ? E.NA : f(one));
     }
-    out.push(row);
-  }
+    return row;
+  })!;
   return { k: 'arr', rows: out };
 }
 
 function liftCall(def: FuncDef, args: Arg[], ctx: Ctx): Arg | null {
-  const lifted = args.map((a, i) => (def.lift === 'all' || def.lift!.includes(i)) && isMulti(a));
+  const lifted = args.map((a, i) => (def.lift === 'all' || def.lift!.includes(i)) && isMulti(a) && !(def.liftArrays && isRange(a)));
   if (!lifted.includes(true)) return null;
   return mapArrays(args, lifted, (one) => scalar(def.fn!(one, ctx), ctx));
 }
 
 function mapUnary(x: Arg, ctx: Ctx, f: (v: Value) => Value): Arg {
   if (isRange(x) || isArr(x)) {
-    const m = toMatrix(x);
+    if (isRange(x) && (x.r2 - x.r1 + 1) * (x.c2 - x.c1 + 1) > MAX_WORK) return E.VALUE;
+    const m = toMatrixFull(x);
     if (m.length === 1 && m[0].length === 1) return f(m[0][0]);
-    return { k: 'arr', rows: m.map((row) => row.map(f)) };
+    return { k: 'arr', rows: mapRows(m.length, [m], (i) => m[i].map(f))! };
   }
   return f(x);
 }
 
 function binScalar(op: string, a: Value, b: Value): Value {
   if (a instanceof FErr) return a;
-  if (b instanceof FErr) return b;
+  if (b instanceof FErr && !'+-*/^'.includes(op)) return b; // there the left side is read first: "a"+#N/A is #VALUE!
   switch (op) {
     case '+':
     case '-':
@@ -513,7 +454,7 @@ function binScalar(op: string, a: Value, b: Value): Value {
       if (x instanceof FErr) return x;
       const y = toStr(b);
       if (y instanceof FErr) return y;
-      return x + y;
+      return x.length + y.length > 32767 ? (x + y).slice(0, 32767) : x + y; // what a cell can hold
     }
     default: {
       const c = compareValues(a, b);
@@ -541,7 +482,7 @@ function binary(op: string, l: Arg, r: Arg, ctx: Ctx): Arg {
   const lArr = isRange(l) || isArr(l);
   const rArr = isRange(r) || isArr(r);
   if (!lArr && !rArr) return binScalar(op, l as Value, r as Value);
-  const tooBig = (a: Arg) => isRange(a) && (a.r2 - a.r1 + 1) * (a.c2 - a.c1 + 1) > 4_000_000;
+  const tooBig = (a: Arg) => isRange(a) && (a.r2 - a.r1 + 1) * (a.c2 - a.c1 + 1) > MAX_WORK;
   if ((lArr && tooBig(l)) || (rArr && tooBig(r))) return E.VALUE;
   const lm = lArr ? toMatrixFull(l) : null;
   const rm = rArr ? toMatrixFull(r) : null;
@@ -553,46 +494,56 @@ function binary(op: string, l: Arg, r: Arg, ctx: Ctx): Arg {
     if (rm.length === 1 && rm[0].length === 1) return mapUnary(l, ctx, (v) => binScalar(op, v, rm[0][0]));
     const rows = Math.max(lm.length, rm.length);
     const cols = Math.max(lm[0].length, rm[0].length);
-    const out: Value[][] = [];
-    for (let i = 0; i < rows; i++) {
+    if (rows * cols > MAX_SHAPE) return E.VALUE; // a whole column times a whole row
+    const out = mapRows(rows, [lm, rm], (i) => {
       const row: Value[] = [];
       for (let j = 0; j < cols; j++) {
         const a = lm[lm.length === 1 ? 0 : i]?.[lm[0].length === 1 ? 0 : j];
         const b = rm[rm.length === 1 ? 0 : i]?.[rm[0].length === 1 ? 0 : j];
         row.push(a === undefined || b === undefined ? E.NA : binScalar(op, a, b));
       }
-      out.push(row);
-    }
-    return { k: 'arr', rows: out };
+      return row;
+    }, MAX_WORK / cols);
+    return out ? { k: 'arr', rows: out } : E.VALUE;
   }
   if (lm) {
     if (lm.length === 1 && lm[0].length === 1) return binScalar(op, lm[0][0], r as Value);
-    return { k: 'arr', rows: lm.map((row) => row.map((v) => binScalar(op, v, r as Value))) };
+    return { k: 'arr', rows: mapRows(lm.length, [lm], (i) => lm[i].map((v) => binScalar(op, v, r as Value)))! };
   }
   const rmm = rm!;
   if (rmm.length === 1 && rmm[0].length === 1) return binScalar(op, l as Value, rmm[0][0]);
-  return { k: 'arr', rows: rmm.map((row) => row.map((v) => binScalar(op, l as Value, v))) };
+  return { k: 'arr', rows: mapRows(rmm.length, [rmm], (i) => rmm[i].map((v) => binScalar(op, l as Value, v)))! };
 }
 
 /** Like toMatrix but never clamps below the requested shape for ranges (needed for elementwise ops). */
-function toMatrixFull(a: Arg): Value[][] {
-  if (isRange(a)) {
-    const rows = Math.min(a.r2 - a.r1 + 1, 1000000);
-    const cols = Math.min(a.c2 - a.c1 + 1, 16384);
-    const cr = clampRange(a);
-    const out: Value[][] = [];
-    for (let r = 0; r < rows; r++) {
-      const row: Value[] = [];
-      for (let c = 0; c < cols; c++) {
-        const rr = a.r1 + r;
-        const cc = a.c1 + c;
-        row.push(rr <= cr.r2 && cc <= cr.c2 ? getCellValue(a.sheet, rr, cc) : null);
-      }
-      out.push(row);
+export function toMatrixFull(a: Arg): Value[][] {
+  if (!isRange(a)) return toMatrix(a);
+  const cols = a.c2 - a.c1 + 1;
+  const cr = clampRange(a);
+  const out: Value[][] = [];
+  // rows below the data are one shared row, so work done on it once can be reused (see mapRows)
+  const blank: Value[] = new Array(cols).fill(null);
+  for (let r = a.r1; r <= a.r2; r++) {
+    if (r > cr.r2) {
+      out.push(blank);
+      continue;
     }
-    return out;
+    const row: Value[] = [];
+    for (let c = a.c1; c <= a.c2; c++) row.push(c > cr.c2 ? null : getCellValue(a.sheet, r, c));
+    out.push(row);
   }
-  return toMatrix(a);
+  return out;
+}
+
+/** Build rows from the rows of some matrices, once for each run of the very same rows. */
+function mapRows(count: number, mats: (Value[][] | null)[], make: (r: number) => Value[], most = Infinity): Value[][] | null {
+  const out: Value[][] = [];
+  for (let r = 0; r < count; r++) {
+    const same = r > 0 && mats.every((m) => !m || m.length === 1 || m[r] === m[r - 1]);
+    if (!same && --most < 0) return null;
+    out.push(same ? out[r - 1] : make(r));
+  }
+  return out;
 }
 
 const finish = (v: Value | undefined): Value => (v === null || v === undefined ? 0 : typeof v === 'number' && !Number.isFinite(v) ? E.NUM : v);
@@ -606,7 +557,8 @@ export function evaluate(ast: Node, ctx: Ctx): Value {
 export function evaluateArray(ast: Node, ctx: Ctx): Value | ArrVal {
   const res = evalNode(ast, ctx);
   if (isMulti(res)) {
-    if (isRange(res) && (res.r2 - res.r1 + 1) * (res.c2 - res.c1 + 1) > MAX_ARRAY) return E.SPILL;
+    const size = isRange(res) ? (res.r2 - res.r1 + 1) * (res.c2 - res.c1 + 1) : res.rows.length * res.rows[0].length;
+    if (size > MAX_ARRAY) return E.SPILL;
     return { k: 'arr', rows: toMatrixFull(res).map((row) => row.map(finish)) };
   }
   return finish(isRange(res) || isArr(res) ? scalar(res, ctx) : res);
@@ -614,6 +566,12 @@ export function evaluateArray(ast: Node, ctx: Ctx): Value | ArrVal {
 
 /** Names that stand for more than one cell, looked up while deciding how to save a formula. */
 type NameNode = (name: string) => Node | null;
+
+/** As arrayish, for an operand: a whole column is calculated cell by cell there, while on its own it means the cell in this row. */
+function manyCells(n: Node, names?: NameNode): boolean {
+  const x = n.k === 'name' ? names?.(n.name) : n;
+  return (x?.k === 'range' && !!x.whole) || arrayish(n, names);
+}
 
 /** Could this expression give more than one cell? */
 export function arrayish(n: Node, names?: NameNode): boolean {
@@ -628,20 +586,25 @@ export function arrayish(n: Node, names?: NameNode): boolean {
     }
     case 'un':
     case 'pct':
-      return arrayish(n.x, names);
+      return manyCells(n.x, names);
     case 'bin': {
       let cur: Node = n;
       while (cur.k === 'bin') {
-        if (arrayish(cur.r, names)) return true;
+        if (manyCells(cur.r, names)) return true;
         cur = cur.l;
       }
-      return arrayish(cur, names);
+      return manyCells(cur, names);
     }
     case 'call': {
       const def = FUNCS.get(n.name);
-      if (def?.array || n.name === 'ANCHORARRAY') return true;
+      if (def?.array || n.name === 'ANCHORARRAY' || REF_OPS.has(n.name)) return true;
+      if (n.name === 'ROW' || n.name === 'COLUMN') {
+        const a = n.args[0];
+        if (a?.k !== 'range') return !!a && arrayish(a, names);
+        return n.name === 'ROW' ? a.a.r !== a.b.r && a.whole !== 'col' : a.a.c !== a.b.c && a.whole !== 'row';
+      }
       if (def?.lift) return n.args.some((a, i) => (def.lift === 'all' || def.lift!.includes(i)) && arrayish(a, names));
-      if (n.name === 'IF' || n.name === 'IFERROR' || n.name === 'IFNA' || n.name === 'LET') return n.args.some((a) => arrayish(a, names));
+      if (['IF', 'IFERROR', 'IFNA', 'LET', 'IFS', 'SWITCH', 'CHOOSE', 'ISFORMULA', 'FORMULATEXT'].includes(n.name)) return n.args.some((a) => arrayish(a, names));
       return false;
     }
     default:
@@ -651,7 +614,9 @@ export function arrayish(n: Node, names?: NameNode): boolean {
 
 /** True when older Excel rules (one cell per range) would give another result, so files must mark the formula as an array. */
 export function needsArray(n: Node, names?: NameNode, top = true): boolean {
-  if ((top || (n.k !== 'range' && n.k !== 'name')) && arrayish(n, names)) return true;
+  if ((top || (n.k !== 'range' && n.k !== 'name' && !(n.k === 'call' && REF_OPS.has(n.name)))) && arrayish(n, names)) return true;
+  if (n.k === 'call' && n.name === 'TYPE' && n.args.some((a) => arrayish(a, names))) return true; // tells a range from a value
+  if (!top && n.k === 'call' && (n.name === 'INDIRECT' || n.name === 'OFFSET')) return true; // only known once calculated
   if (n.k === 'call' && (n.name === 'SUMPRODUCT' || n.name === 'SINGLE')) return false; // these always worked on whole arrays
   if (n.k === 'un' || n.k === 'pct') return needsArray(n.x, names, false);
   if (n.k === 'bin') {
@@ -709,7 +674,8 @@ export function collectRefs(n: Node, out: DepRef[], names: string[], volatile: {
       const def = FUNCS.get(n.name);
       if (def && def.volatile) volatile.v = true;
       if (def && def.dynamic) volatile.dyn = true;
-      for (const a of n.args) collectRefs(a, out, names, volatile);
+      const place = n.name === 'ROW' || n.name === 'COLUMN' || n.name === 'ROWS' || n.name === 'COLUMNS'; // where cells are, not what is in them
+      for (const a of n.args) if (!(place && (a.k === 'ref' || a.k === 'range'))) collectRefs(a, out, names, volatile);
       break;
     }
     default:

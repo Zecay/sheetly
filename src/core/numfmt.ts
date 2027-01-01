@@ -45,7 +45,7 @@ interface Section {
 
 const sectionCache = new Map<string, Section[]>();
 
-function splitSections(fmt: string): string[] {
+export function splitSections(fmt: string): string[] {
   const out: string[] = [];
   let cur = '';
   let inQ = false;
@@ -176,11 +176,11 @@ function parseSection(src: string): Section {
       i += m[1].length;
       continue;
     }
-    if (/[ymdhsYMDHS]/.test(ch)) {
+    if (/[ymdhsYMDHS]/.test(ch) || (ch === 'e' && !toks.some((t) => t.t === 'digit'))) {
       let j = i;
       const lc = ch.toLowerCase();
       while (j < n && src[j].toLowerCase() === lc) j++;
-      toks.push({ t: 'date', k: lc.repeat(j - i) });
+      toks.push({ t: 'date', k: lc === 'e' ? 'yyyy' : lc.repeat(j - i) });
       isDate = true;
       i = j;
       continue;
@@ -194,7 +194,7 @@ function parseSection(src: string): Section {
 function getSections(fmt: string): Section[] {
   let s = sectionCache.get(fmt);
   if (!s) {
-    s = splitSections(fmt).map(parseSection);
+    s = splitSections(/^\[\$-F800\]/i.test(fmt) ? 'dddd, mmmm d, yyyy' : fmt).map(parseSection); // F800 = the system's long date
     if (sectionCache.size > 500) sectionCache.clear();
     sectionCache.set(fmt, s);
   }
@@ -211,14 +211,21 @@ export function isTextFormat(fmt: string): boolean {
   return fmt === '@';
 }
 
+/** |x| with d decimals, rounded half up on the 15 digits Excel keeps. */
+export function fixedDigits(x: number, d: number): string {
+  const [m, exp] = Math.abs(x).toExponential(14).split('e');
+  const e = Number(exp);
+  const all = m.replace('.', ''); // 15 digits; the first stands for 10^e
+  const keep = e + 1 + d; // digits up to the last decimal shown
+  let n = keep < 0 ? 0n : BigInt(all.slice(0, keep) || '0');
+  if (keep > 15) n *= 10n ** BigInt(keep - 15);
+  else if (keep >= 0 && all.charCodeAt(keep) >= 53) n += 1n;
+  const t = n.toString().padStart(d + 1, '0');
+  return d ? t.slice(0, -d) + '.' + t.slice(-d) : t;
+}
+
 function roundHalfUp(x: number, d: number): number {
-  if (d > 15) return x;
-  const neg = x < 0;
-  const a = Math.abs(x);
-  const s = a.toString();
-  if (s.includes('e')) return neg ? -a : a;
-  const r = Number(Math.round(Number(a + 'e' + d)) + 'e-' + d);
-  return neg ? -r : r;
+  return d > 15 || !Number.isFinite(x) ? x : Math.sign(x) * Number(fixedDigits(x, d));
 }
 
 export function generalFormat(x: number): string {
@@ -255,51 +262,49 @@ function condOk(sec: Section, x: number): boolean {
   return true;
 }
 
-/** Pick the section for a number and say whether the minus sign should be dropped. */
-function pickSection(secs: Section[], x: number): { sec: Section; abs: boolean } {
-  const hasCond = secs.some((s) => s.cond);
-  if (hasCond) {
-    for (let i = 0; i < Math.min(secs.length, 2); i++) {
-      const s = secs[i];
-      if (s.cond && condOk(s, x)) return { sec: s, abs: i > 0 && x < 0 ? true : false };
-    }
-    // fallback: the first section without a condition, else last
-    const rest = secs.find((s) => !s.cond);
-    return { sec: rest ?? secs[secs.length - 1], abs: false };
+const hasText = (s: Section) => s.toks.some((t) => t.t === 'text');
+/** The section text goes to: the fourth, or a last one with "@". */
+const textSection = (secs: Section[]): Section | undefined => secs[3] ?? (hasText(secs[secs.length - 1]) ? secs[secs.length - 1] : undefined);
+
+/** Pick the section for a number and say whether it shows its own minus sign. */
+function pickSection(all: Section[], x: number): { sec?: Section; minus: boolean } {
+  const secs = all.length < 4 && textSection(all) ? all.slice(0, -1) : all.slice(0, 3);
+  const neg = x < 0;
+  if (!secs.length) return { minus: neg };
+  if (secs.some((s) => s.cond)) {
+    for (const s of secs.slice(0, 2)) if (s.cond && condOk(s, x)) return { sec: s, minus: neg && !(/^[<=]/.test(s.cond.op) && s.cond.v <= 0) };
+    return { sec: secs.find((s) => !s.cond) ?? secs[secs.length - 1], minus: neg };
   }
-  if (secs.length === 1) return { sec: secs[0], abs: false };
-  if (secs.length === 2) return x < 0 ? { sec: secs[1], abs: true } : { sec: secs[0], abs: false };
-  if (x < 0) return { sec: secs[1], abs: true };
-  if (x === 0) return { sec: secs[2], abs: false };
-  return { sec: secs[0], abs: false };
+  if (secs.length === 1) return { sec: secs[0], minus: neg };
+  if (neg) return { sec: secs[1], minus: false };
+  return { sec: secs.length > 2 && x === 0 ? secs[2] : secs[0], minus: false };
 }
 
 export function formatValue(v: number | string | boolean | FErr | null, fmt: string, opts?: { width?: number }): Formatted {
   if (v === null) return { text: '', isNumber: false };
   if (v instanceof FErr) return { text: v.code, isNumber: false };
-  if (typeof v === 'boolean') return { text: v ? 'TRUE' : 'FALSE', isNumber: false };
+  if (typeof v === 'boolean') v = v ? 'TRUE' : 'FALSE';
   if (typeof v === 'string') {
     if (!fmt || fmt === 'General') return { text: v, isNumber: false };
-    const secs = getSections(fmt);
-    const sec = secs.length >= 4 ? secs[3] : secs.find((s) => s.toks.some((t) => t.t === 'text'));
+    const sec = textSection(getSections(fmt));
     if (!sec) return { text: v, isNumber: false };
     let out = '';
     for (const t of sec.toks) {
       if (t.t === 'text') out += v;
       else if (t.t === 'lit') out += t.s;
+      else if (t.t === 'fill') out += FILL_MARK;
     }
     return { text: out, color: sec.color, isNumber: false };
   }
   // number
   if (!fmt || fmt === 'General') return { text: generalFormat(v), isNumber: true };
-  const secs = getSections(fmt);
-  const { sec, abs } = pickSection(secs, v);
-  let x = abs ? Math.abs(v) : v;
-  if (sec.toks.length === 1 && sec.toks[0].t === 'general') return { text: generalFormat(x), color: sec.color, isNumber: true };
-  if (sec.toks.length === 0) return { text: '', color: sec.color, isNumber: true };
+  const { sec, minus } = pickSection(getSections(fmt), v);
+  if (!sec) return { text: generalFormat(v), isNumber: true }; // only a section for text
+  if (sec.toks.length === 0) return { text: minus ? '-' : '', color: sec.color, isNumber: true };
   let text: string;
-  if (sec.isDate) text = formatDate(sec, x);
-  else text = formatNumberSection(sec, x, secs.length === 1 && v < 0);
+  if (sec.toks.some((t) => t.t === 'general')) text = (minus ? '-' : '') + sec.toks.map((t) => (t.t === 'general' ? generalFormat(Math.abs(v as number)) : tokLit(t))).join('');
+  else if (sec.isDate) text = formatDate(sec, v);
+  else text = formatNumberSection(sec, v, minus);
   return { text, color: sec.color, isNumber: true };
 }
 
@@ -307,13 +312,10 @@ export function formatValue(v: number | string | boolean | FErr | null, fmt: str
 
 function formatNumberSection(sec: Section, x: number, addMinus: boolean): string {
   const toks = sec.toks;
-  let neg = x < 0;
-  if (addMinus) neg = x < 0;
-  else if (x < 0) neg = false;
   let a = Math.abs(x);
 
   // fractions
-  if (toks.some((t) => t.t === 'slash') && toks.some((t) => t.t === 'digit')) return formatFraction(toks, a, addMinus && x < 0);
+  if (toks.some((t) => t.t === 'slash') && toks.some((t) => t.t === 'digit')) return formatFraction(toks, a, addMinus);
 
   // percent scaling
   let pcts = 0;
@@ -328,7 +330,7 @@ function formatNumberSection(sec: Section, x: number, addMinus: boolean): string
     // no placeholders: just literals (e.g. "N/A" or text only section)
     let out = '';
     for (const t of toks) out += tokLit(t);
-    return (addMinus && x < 0 ? '-' : '') + out;
+    return (addMinus ? '-' : '') + out;
   }
   let scale = 0;
   for (let i = lastDigit + 1; i < toks.length && toks[i].t === 'comma'; i++) scale++;
@@ -355,18 +357,18 @@ function formatNumberSection(sec: Section, x: number, addMinus: boolean): string
     if (intDigitsPattern > 1) e = Math.floor(e / intDigitsPattern) * intDigitsPattern;
     let mant = a === 0 ? 0 : a / Math.pow(10, e);
     mant = roundHalfUp(mant, decPlaces);
-    if (mant >= Math.pow(10, Math.max(1, intDigitsPattern))) {
-      mant /= 10;
-      e += 1;
+    const step = Math.max(1, intDigitsPattern);
+    if (mant >= Math.pow(10, step)) {
+      mant /= Math.pow(10, step);
+      e += step;
     }
     a = mant;
     const es = String(Math.abs(e)).padStart(expDigits, '0');
     expStr = 'E' + (e < 0 ? '-' : et.sign ? '+' : '') + es;
-  } else {
-    a = roundHalfUp(a, decPlaces);
   }
 
-  const fixed = a.toFixed(Math.min(decPlaces, 100));
+  const fixed = fixedDigits(a, decPlaces);
+  if (!/[1-9]/.test(fixed)) addMinus = false; // -0.004 as 0.00 is just 0.00
   let [ip, fp = ''] = fixed.split('.');
   // integer pattern contains '0'?
   let hasZeroInt = false;
@@ -374,7 +376,8 @@ function formatNumberSection(sec: Section, x: number, addMinus: boolean): string
     const t = toks[i];
     if (t.t === 'digit' && t.c === '0') hasZeroInt = true;
   }
-  if (ip === '0' && !hasZeroInt) ip = '';
+  if (ip === '0' && expIdx >= 0) ip = ip.repeat(Math.max(1, toks.slice(firstDigit, endInt).filter((t) => t.t === 'digit').length));
+  else if (ip === '0' && !hasZeroInt) ip = '';
   const grouping = (() => {
     for (let i = firstDigit; i < lastDigit; i++) if (toks[i].t === 'comma') return true;
     return false;
@@ -384,14 +387,14 @@ function formatNumberSection(sec: Section, x: number, addMinus: boolean): string
   let out = '';
   let negDone = false;
   const putNeg = () => {
-    if (addMinus && x < 0 && !negDone) {
+    if (addMinus && !negDone) {
       out += '-';
       negDone = true;
     }
   };
   for (let i = 0; i < firstDigit; i++) {
     const t = toks[i];
-    if (t.t === 'lit' && !negDone && addMinus && x < 0 && !/[\s]/.test(t.s)) {
+    if ((t.t === 'pct' || (t.t === 'lit' && !/[\s]/.test(t.s))) && !negDone) {
       // minus goes before currency symbol etc.
       putNeg();
     }
@@ -430,22 +433,19 @@ function formatNumberSection(sec: Section, x: number, addMinus: boolean): string
     const stop = expIdx >= 0 ? expIdx : lastDigit + 1;
     const decToks = toks.slice(decIdx + 1, stop);
     const digitToks = decToks.filter((t) => t.t === 'digit') as { t: 'digit'; c: string }[];
-    // trim trailing '#'
+    // zeros at the end: '#' leaves them out, '?' writes a space
     let keep = fp.length;
-    for (let k = digitToks.length - 1; k >= 0 && digitToks[k].c === '#' && keep > 0 && fp[keep - 1] === '0'; k--) keep--;
-    const kept = fp.slice(0, keep);
+    for (let k = digitToks.length - 1; k >= 0 && digitToks[k].c !== '0' && keep > 0 && fp[keep - 1] === '0'; k--) keep--;
     let res = '';
-    let di2 = 0;
+    let at = 0;
     for (const t of decToks) {
       if (t.t === 'digit') {
-        if (di2 < kept.length) res += kept[di2];
+        if (at < keep) res += fp[at];
         else if (t.c === '?') res += ' ';
-        di2++;
+        at++;
       } else if (t.t !== 'comma') res += tokLit(t);
     }
-    if (kept.length > 0 || decToks.some((t) => t.t === 'digit' && t.c !== '#') || true) out += '.' + res;
-    // Excel hides the point when no decimals remain and pattern is all '#'
-    if (kept.length === 0 && digitToks.every((t) => t.c === '#')) out = out.slice(0, out.length - 1 - res.length) + res;
+    out += '.' + res; // Excel keeps the point, as in "5."
   }
   out += expStr;
   // suffix
@@ -473,41 +473,62 @@ function tokLit(t: Tok): string {
   }
 }
 
+/** The closest n/d with d up to max, by continued fractions, as Excel does. */
+function nearest(x: number, max: number): [number, number] {
+  let [p0, q0, p1, q1] = [1, 0, Math.floor(x), 1];
+  let b = x;
+  while (b - Math.floor(b) > 1e-9) {
+    b = 1 / (b - Math.floor(b));
+    const a = Math.floor(b + 1e-9);
+    const q = a * q1 + q0;
+    if (q > max) break;
+    [p0, q0, p1, q1] = [p1, q1, a * p1 + p0, q];
+    if (Math.abs(x - p1 / q1) < 1e-9) break;
+  }
+  // a fraction between the last two can be closer
+  const k = Math.floor((max - q0) / q1);
+  const p = k * p1 + p0;
+  const q = k * q1 + q0;
+  return k > 0 && Math.abs(x - p / q) < Math.abs(x - p1 / q1) - 1e-12 ? [p, q] : [p1, q1];
+}
+
 function formatFraction(toks: Tok[], a: number, neg: boolean): string {
-  const slashIdx = toks.findIndex((t) => t.t === 'slash');
-  let denDigits = 0;
-  for (let i = slashIdx + 1; i < toks.length; i++) if (toks[i].t === 'digit') denDigits++;
-  const maxDen = Math.pow(10, Math.max(1, denDigits)) - 1;
-  const whole = Math.floor(a);
-  const frac = a - whole;
-  let bn = 0;
-  let bd = 1;
-  let best = frac;
-  for (let d = 1; d <= maxDen; d++) {
-    const n = Math.round(frac * d);
-    const err = Math.abs(frac - n / d);
-    if (err < best - 1e-12) {
-      best = err;
-      bn = n;
-      bd = d;
-    }
-  }
-  let w = whole;
-  if (bn === bd) {
+  const slash = toks.findIndex((t) => t.t === 'slash');
+  let numFrom = slash;
+  while (numFrom > 0 && toks[numFrom - 1].t === 'digit') numFrom--;
+  let denTo = slash + 1;
+  while (denTo < toks.length && (toks[denTo].t === 'digit' || (toks[denTo].t === 'lit' && /^\d$/.test((toks[denTo] as { s: string }).s)))) denTo++;
+  const den = toks.slice(slash + 1, denTo);
+  const fixed = den.some((t) => t.t === 'lit') ? Number(den.map((t) => (t.t === 'lit' ? t.s : '0')).join('')) : 0;
+  const digit = (t: Tok) => t.t === 'digit';
+  const wholeAt = toks.findIndex((t, i) => i < numFrom && digit(t));
+  let wholeTo = wholeAt;
+  while (wholeTo >= 0 && wholeTo < numFrom && digit(toks[wholeTo])) wholeTo++;
+  let w = wholeAt >= 0 ? Math.floor(a + 1e-12) : 0;
+  const x = Math.max(0, a - w);
+  let [n, d] = fixed ? [Math.round(x * fixed), fixed] : nearest(x, Math.pow(10, Math.max(1, den.length)) - 1);
+  if (wholeAt >= 0 && n === d) {
     w += 1;
-    bn = 0;
-    bd = 1;
+    n = 0;
   }
-  const hasWhole = toks.slice(0, slashIdx).filter((t) => t.t === 'digit').length > 1;
+  const pad = (s: string, pat: Tok[], left: boolean) => {
+    const fill = Array.from({ length: Math.max(0, pat.length - s.length) }, (_, i) => {
+      const c = (pat[left ? i : pat.length - 1 - i] as { c?: string }).c;
+      return c === '0' && left ? '0' : c === '?' ? ' ' : '';
+    }).join('');
+    return left ? fill + s : s + fill;
+  };
+  const numText = pad(String(n), toks.slice(numFrom, slash), true) + '/' + pad(String(d), den, false);
   let out = neg ? '-' : '';
-  if (!hasWhole) {
-    bn += w * bd;
-    w = 0;
-  }
-  if (hasWhole && w > 0) out += w + ' ';
-  else if (hasWhole && bn === 0) out += w;
-  if (bn !== 0) out += bn + '/' + bd;
-  else if (!hasWhole) out += '0';
+  toks.forEach((t, i) => {
+    if (i >= wholeAt && i < wholeTo) {
+      if (i > wholeAt) return;
+      const pat = toks.slice(wholeAt, wholeTo);
+      out += w || n === 0 || pat.some((p) => (p as { c?: string }).c === '0') ? pad(String(w), pat, true) : pat.map((p) => ((p as { c?: string }).c === '?' ? ' ' : '')).join('');
+    } else if (i >= numFrom && i < denTo) {
+      if (i === numFrom) out += wholeAt >= 0 && n === 0 ? ' '.repeat(numText.length) : numText;
+    } else out += tokLit(t);
+  });
   return out;
 }
 
@@ -516,7 +537,19 @@ function formatFraction(toks: Tok[], a: number, neg: boolean): string {
 function formatDate(sec: Section, x: number): string {
   const toks = sec.toks;
   const hasAmPm = toks.some((t) => t.t === 'ampm');
-  if (x < 0) return '#'.repeat(10);
+  const parts = toks.filter((t) => t.t === 'date') as { t: 'date'; k: string }[];
+  const only = parts.length === 1 && parts[0].k[0] === '['; // [h] alone also shows negative and endless times
+  if (only && x < 0) return '-' + formatDate(sec, -x);
+  if (!only && (x < 0 || x >= 2958466)) return '#'.repeat(10); // dates end with the year 9999
+  // times round to the second, or to the decimals shown
+  const secAt = toks.findIndex((t) => t.t === 'date' && /^\[?s/.test(t.k));
+  {
+    let dec = 0;
+    if (secAt >= 0 && toks[secAt + 1]?.t === 'dec') while (toks[secAt + 2 + dec]?.t === 'digit') dec++;
+    const unit = Math.pow(10, Math.min(dec, 3));
+    const day = Math.floor(x);
+    x = day + Math.round(Number(((x - day) * 86400 * unit).toPrecision(12))) / (86400 * unit);
+  }
   const ymd = serialToYmd(x);
   const tm = serialToTime(x);
   const total = Math.round(x * 86400);
@@ -550,13 +583,13 @@ function formatDate(sec: Section, x: number): string {
           let isMin = false;
           for (let j = i - 1; j >= 0; j--) {
             const p = toks[j];
-            if (p.t === 'date') { isMin = p.k[0] === 'h' || p.k === '[h]'; break; }
+            if (p.t === 'date') { isMin = /^\[?h/.test(p.k); break; }
             if (p.t === 'ampm') break;
           }
           if (!isMin) {
             for (let j = i + 1; j < toks.length; j++) {
               const p = toks[j];
-              if (p.t === 'date') { isMin = p.k[0] === 's'; break; }
+              if (p.t === 'date') { isMin = /^\[?s/.test(p.k); break; }
               if (p.t === 'ampm') break;
             }
           }
@@ -578,7 +611,7 @@ function formatDate(sec: Section, x: number): string {
       }
     } else if (t.t === 'ampm') {
       const pm = tm.h >= 12;
-      if (/^A\/P$/i.test(t.s)) out += pm ? 'P' : 'A';
+      if (/^A\/P$/i.test(t.s)) out += t.s[pm ? 2 : 0];
       else out += pm ? 'PM' : 'AM';
     } else if (t.t === 'dec') {
       // fractional seconds
@@ -617,10 +650,10 @@ export const BUILTIN_FORMATS: Record<number, string> = {
   20: 'h:mm',
   21: 'h:mm:ss',
   22: 'm/d/yyyy h:mm',
-  37: '#,##0 ;(#,##0)',
-  38: '#,##0 ;[Red](#,##0)',
-  39: '#,##0.00;(#,##0.00)',
-  40: '#,##0.00;[Red](#,##0.00)',
+  37: '#,##0_);(#,##0)',
+  38: '#,##0_);[Red](#,##0)',
+  39: '#,##0.00_);(#,##0.00)',
+  40: '#,##0.00_);[Red](#,##0.00)',
   41: '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)',
   42: '_("$"* #,##0_);_("$"* (#,##0);_("$"* "-"_);_(@_)',
   43: '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)',

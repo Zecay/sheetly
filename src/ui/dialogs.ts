@@ -100,8 +100,8 @@ export function openFormatCells(app: App, startTab: string): void {
     const f = formatValue(typeof sample === 'object' ? 1234.5 : sample, st.fmt ?? 'General').text.split('').join(' ');
     preview.textContent = f || 'AaBbCcYyZz';
     Object.assign(preview.style, {
-      fontFamily: st.font ? `"${st.font}", Calibri, Carlito, sans-serif` : 'Calibri, Carlito, "Liberation Sans", Arial, sans-serif',
-      fontSize: (st.size ?? 11) * (4 / 3) + 'px',
+      fontFamily: `"${st.font ?? app.wb.baseFont.name}", Calibri, Carlito, "Liberation Sans", Arial, sans-serif`,
+      fontSize: (st.size ?? app.wb.baseFont.size) * (4 / 3) + 'px',
       fontWeight: st.bold ? 'bold' : 'normal',
       fontStyle: st.italic ? 'italic' : 'normal',
       textDecoration: [st.underline ? 'underline' : '', st.strike ? 'line-through' : ''].join(' ') || 'none',
@@ -293,9 +293,9 @@ export function openFormatCells(app: App, startTab: string): void {
     strike.addEventListener('change', () => set('strike', strike.checked ? true : null));
     return h('div', {},
       h('div', { class: 'cols2', style: { gridTemplateColumns: '1.3fr 1fr 0.7fr' } },
-        h('div', {}, h('label', { class: 'lbl', style: { marginTop: '0' } }, 'Font:'), mkList(fonts, st.font ?? 'Calibri', (v) => set('font', v === 'Calibri' ? null : v))),
+        h('div', {}, h('label', { class: 'lbl', style: { marginTop: '0' } }, 'Font:'), mkList(fonts, st.font ?? app.wb.baseFont.name, (v) => set('font', v === app.wb.baseFont.name ? null : v))),
         h('div', {}, h('label', { class: 'lbl', style: { marginTop: '0' } }, 'Font style:'), mkList(styles, curStyle, (v) => { set('bold', v.includes('Bold') ? true : null); set('italic', v.includes('Italic') ? true : null); })),
-        h('div', {}, h('label', { class: 'lbl', style: { marginTop: '0' } }, 'Size:'), mkList(sizes, String(st.size ?? 11), (v) => set('size', parseInt(v, 10) === 11 ? null : parseInt(v, 10)))),
+        h('div', {}, h('label', { class: 'lbl', style: { marginTop: '0' } }, 'Size:'), mkList(sizes, String(st.size ?? app.wb.baseFont.size), (v) => set('size', parseInt(v, 10) === app.wb.baseFont.size ? null : parseInt(v, 10)))),
       ),
       h('div', { class: 'form-row', style: { marginTop: '10px' } }, h('label', {}, 'Color:'), color, auto),
       h('div', { class: 'form-row' }, ul, h('label', { style: { minWidth: '90px' } }, 'Underline'), strike, h('label', {}, 'Strikethrough')),
@@ -454,7 +454,7 @@ export function openNameManager(app: App): void {
   const refInput = h('input', { type: 'text', class: 'txt', style: { width: '100%' } }) as HTMLInputElement;
   const render = () => {
     tbody.innerHTML = '';
-    const names = Array.from(wb.names.entries()).sort((a, b) => a[1].name.localeCompare(b[1].name));
+    const names = Array.from(wb.names.entries()).filter(([, n]) => wb.shownNames().includes(n)).sort((a, b) => a[1].name.localeCompare(b[1].name));
     if (!names.length) tbody.append(h('tr', {}, h('td', { colspan: '2', style: { color: 'var(--muted)' } }, 'No names defined yet.')));
     for (const [key, n] of names) {
       const owner = n.scope === undefined ? '' : ` (${wb.sheetById(n.scope)?.name ?? '?'})`;
@@ -648,7 +648,7 @@ export function openFindReplace(app: App, withReplace: boolean): void {
 export function openGoTo(app: App): void {
   const inp = h('input', { type: 'text', class: 'txt', style: { width: '100%' } }) as HTMLInputElement;
   const list = h('div', { class: 'listbox', style: { height: '120px' } });
-  for (const n of app.wb.names.values()) {
+  for (const n of app.wb.shownNames()) {
     const li = h('div', { class: 'li' }, n.name);
     li.addEventListener('click', () => (inp.value = n.name));
     list.append(li);
@@ -977,7 +977,7 @@ export function openInsertFunction(app: App): void {
     const q = search.value.trim().toUpperCase();
     const cat = catSel.value;
     const names = Array.from(FUNCS.keys())
-      .filter((n) => n !== 'SINGLE' && n !== 'ANCHORARRAY' && (!q || n.includes(q)) && (cat === 'all' || FUNCTION_CATEGORIES[cat].includes(n)))
+      .filter((n) => n !== 'SINGLE' && n !== 'ANCHORARRAY' && n[0] !== '_' && (!q || n.includes(q)) && (cat === 'all' || FUNCTION_CATEGORIES[cat].includes(n)))
       .sort();
     for (const n of names) {
       const li = h('div', { class: 'li' + (n === selName ? ' sel' : '') }, n);

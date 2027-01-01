@@ -9,8 +9,8 @@ import { ICON_SET_MENU } from './cficons';
 import type { App } from './app';
 import { CELL_STYLES } from './app';
 
-/** Phone-sized screen (matches the max-width: 760px rules in style.css). */
-const compactScreen = () => window.matchMedia('(max-width: 760px)').matches;
+/** Phone-sized screen, also held sideways (matches the rules for body.rb-closed in style.css). */
+const compactScreen = () => window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 480px)').matches;
 
 type Tip = [string, string, string?];
 
@@ -550,8 +550,8 @@ export class Ribbon {
     const font = this.group('Font', [
       this.col(
         this.row(
-          this.combo(104, () => FONTS, () => st().font ?? 'Calibri', (v) => a.run('font', v), ['Font', 'Pick a new font for your text.']),
-          this.combo(34, () => SIZES, () => String(st().size ?? 11), (v) => { const n = parseFloat(v); if (n > 0 && n <= 409) void a.run('size', n); }, ['Font Size', 'Change the size of your text.']),
+          this.combo(104, () => FONTS, () => st().font ?? a.wb.baseFont.name, (v) => a.run('font', v), ['Font', 'Pick a new font for your text.']),
+          this.combo(34, () => SIZES, () => String(st().size ?? a.wb.baseFont.size), (v) => { const n = parseFloat(v); if (n > 0 && n <= 409) void a.run('size', n); }, ['Font Size', 'Change the size of your text.']),
           this.small({ icon: 'plus', tip: ['Increase Font Size', 'Make your text a bit bigger.', 'Ctrl+Shift+>'], cmd: () => a.run('sizeInc') }),
           this.small({ icon: 'minimize', tip: ['Decrease Font Size', 'Make your text a bit smaller.', 'Ctrl+Shift+<'], cmd: () => a.run('sizeDec') }),
         ),
@@ -814,7 +814,7 @@ export class Ribbon {
           this.small({
             icon: 'fx', label: 'Use in Formula', left: true, tip: ['Use in Formula', 'Choose a name used in this workbook and insert it into the current formula.'],
             menu: () => {
-              const names = Array.from(a.wb.names.values());
+              const names = a.wb.shownNames();
               return names.length ? names.map((n) => ({ label: n.name, cmd: () => a.run('insertFn', n.name) })) : [{ label: '(no names defined)', disabled: true }];
             },
           }),

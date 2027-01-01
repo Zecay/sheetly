@@ -2,13 +2,15 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { MAX_COLS, MAX_ROWS, Rect, a1, cellKey, colIndex, colName, keyCol, keyRow, parseCell, parseRect, rectText } from './addr';
 import { BUILTIN_FORMATS, isDateFormat } from './numfmt';
-import { Border, CFRule, Cell, CellComment, CellStyle, DataValidation, Hyperlink, Sheet, Workbook, cleanSheetName, clipText, isValidDefinedName } from './model';
+import { Border, CFPoint, CFRule, Cell, CellComment, CellStyle, DataValidation, Hyperlink, Sheet, Workbook, cleanSheetName, clipText, isValidDefinedName } from './model';
 import { dropArrayValues, normalizeSheetNames } from './ops';
 import { FUNCS, arrayish, needsArray } from './eval';
 import { XNode, child, esc, escText, kids, parseXml } from './xml';
 import { chartXml, drawingParts, readSheetCharts } from './xlsxchart';
+import { chartRaw, fileSRefs, toXml } from './keep';
+import { colsXml, filterXml, outlineAttrs, pageXml, protectionXml, readSheetKeep, readWorkbookKeep, rowAttrs, tableHeaders, tableXml, totalConstant, usedMedia } from './xlsxkeep';
 import { E, FErr, Value, errFromCode, ymdToSerial } from './values';
-import { Node, parseFormula, shiftFormula, tokenize } from './parser';
+import { Node, Token, parseFormula, shiftFormula, tokenize } from './parser';
 
 // Excel's limits
 const MAX_CELL_TEXT = 32767;
@@ -18,6 +20,9 @@ const MAX_HYPERLINKS = 65530;
 const DATE1904_OFFSET = 1462;
 const XLSX_ERRORS = new Set(['#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A']);
 const DV_ATTRS = ['type', 'errorStyle', 'imeMode', 'operator', 'allowBlank', 'showDropDown', 'showInputMessage', 'showErrorMessage', 'errorTitle', 'error', 'promptTitle', 'prompt'];
+
+/** A formula that reads another workbook: [1]Sheet1!A1. */
+export const readsOtherBook = (f: string): boolean => /\[\d+\]/.test(f);
 
 /** Keep the first of any overlapping merges and drop single-cell ones: Excel repairs a file containing either. */
 function cleanMerges(list: Rect[]): Rect[] {
@@ -81,13 +86,32 @@ export const INDEXED = [
   '3366FF', '33CCCC', '99CC00', 'FFCC00', 'FF9900', 'FF6600', '666699', '969696', '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333',
 ];
 
+/** Lighter or darker, the way Excel does it: on the brightness, with Windows' whole-number color math (0 to 240). */
 function tint(hex: string, t: number): string {
   const c = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  const out = c.map((v) => {
-    const x = t < 0 ? v * (1 + t) : v + (255 - v) * t;
-    return Math.max(0, Math.min(255, Math.round(x)));
-  });
-  return out.map((v) => v.toString(16).padStart(2, '0')).join('');
+  const int = Math.floor;
+  const max = Math.max(...c);
+  const min = Math.min(...c);
+  const sum = max + min;
+  const d = max - min;
+  let L = int((sum * 240 + 255) / 510);
+  let H = 160;
+  let S = 0;
+  if (d) {
+    S = L <= 120 ? int((d * 240 + int(sum / 2)) / sum) : int((d * 240 + int((510 - sum) / 2)) / (510 - sum));
+    const [r, g, b] = c.map((v) => int(((max - v) * 40 + int(d / 2)) / d));
+    H = c[0] === max ? b - g : c[1] === max ? 80 + r - b : 160 + g - r;
+    H = (H + 240) % 240;
+  }
+  L = int((t < 0 ? L * (1 + t) : L * (1 - t) + 240 * t) + 1e-6);
+  const hi = L <= 120 ? int((L * (240 + S) + 120) / 240) : L + S - int((L * S + 120) / 240);
+  const lo = 2 * L - hi;
+  const part = (h: number) => {
+    h = (h + 240) % 240;
+    const v = h < 40 ? lo + int(((hi - lo) * h + 20) / 40) : h < 120 ? hi : h < 160 ? lo + int(((hi - lo) * (160 - h) + 20) / 40) : lo;
+    return Math.max(0, Math.min(255, int((v * 255 + 120) / 240)));
+  };
+  return [part(H + 80), part(H), part(H - 80)].map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
 function readColor(n: XNode | undefined, theme: string[]): string | undefined {
@@ -120,12 +144,12 @@ const BORDER_MAP: Record<string, Border['style']> = {
   mediumDashed: 'dashed', dashDot: 'dashed', mediumDashDot: 'dashed', dashDotDot: 'dashed', mediumDashDotDot: 'dashed', slantDashDot: 'dashed',
 };
 
-function parseFont(f: XNode, theme: string[]): CellStyle {
+function parseFont(f: XNode, theme: string[], base = { name: 'Calibri', size: 11 }): CellStyle {
   const st: CellStyle = {};
   const name = child(f, 'name')?.attrs.val;
-  if (name && name !== 'Calibri') st.font = name;
+  if (name && name !== base.name) st.font = name;
   const sz = child(f, 'sz')?.attrs.val;
-  if (sz && parseFloat(sz) !== 11) st.size = parseFloat(sz);
+  if (sz && parseFloat(sz) !== base.size) st.size = parseFloat(sz);
   const b = child(f, 'b');
   if (b && b.attrs.val !== '0' && b.attrs.val !== 'false') st.bold = true;
   const i = child(f, 'i');
@@ -136,6 +160,8 @@ function parseFont(f: XNode, theme: string[]): CellStyle {
   if (s && s.attrs.val !== '0' && s.attrs.val !== 'false') st.strike = true;
   const col = readColor(child(f, 'color'), theme);
   if (col && col !== '#000000') st.color = col;
+  const more = f.children.filter((x) => (x.tag === 'u' && x.attrs.val && x.attrs.val !== 'single' && x.attrs.val !== 'none') || (x.tag === 'vertAlign' && x.attrs.val !== 'baseline'));
+  if (more.length) st.fontMore = more.map((x) => toXml(x)).join('');
   return st;
 }
 
@@ -143,7 +169,19 @@ function parseBorderSide(n: XNode | undefined, theme: string[]): Border | undefi
   if (!n || !n.attrs.style) return undefined;
   const style = BORDER_MAP[n.attrs.style];
   if (!style) return undefined;
-  return { style, color: readColor(child(n, 'color'), theme) ?? '#000000' };
+  return { style, color: readColor(child(n, 'color'), theme) ?? '#000000', ...(style !== n.attrs.style ? { as: n.attrs.style } : {}) };
+}
+
+interface Legacy {
+  cell: Cell;
+  r: number;
+  c: number;
+}
+
+/** The parts of a text with mixed formatting, or undefined when it has only one look. */
+function richOf(si: XNode): string | undefined {
+  const runs = kids(si, 'r');
+  return runs.some((r) => child(r, 'rPr')) ? runs.map((r) => toXml(r)).join('') : undefined;
 }
 
 export interface XlsxResult {
@@ -152,6 +190,9 @@ export interface XlsxResult {
 
 const MAX_ENTRY_BYTES = 100 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
+
+/** <b/> and <b val="1"/> are on, <b val="0"/> is off. */
+const isOn = (n: XNode | undefined): boolean => !!n && n.attrs.val !== '0' && n.attrs.val !== 'false';
 
 export function readXlsx(data: Uint8Array): Workbook {
   let totalSize = 0;
@@ -170,9 +211,10 @@ export function readXlsx(data: Uint8Array): Workbook {
   const wbXml = get('xl/workbook.xml');
   if (!wbXml) throw new Error('Not a valid .xlsx file (xl/workbook.xml is missing).');
   const wbNode = parseXml(wbXml);
-  const rels = new Map<string, string>();
   const relXml = get('xl/_rels/workbook.xml.rels');
-  if (relXml) for (const r of kids(parseXml(relXml), 'Relationship')) rels.set(r.attrs.Id, r.attrs.Target);
+  const relNodes = relXml ? kids(parseXml(relXml), 'Relationship') : [];
+  const rels = new Map(relNodes.map((r) => [r.attrs.Id, r.attrs.Target]));
+  const relTypes = new Map(relNodes.map((r) => [r.attrs.Id, r.attrs.Type ?? '']));
 
   // theme colours
   let theme = THEME_DEFAULT.slice();
@@ -194,10 +236,16 @@ export function readXlsx(data: Uint8Array): Workbook {
   const sst: string[] = [];
   const sstXml = get('xl/sharedStrings.xml');
   (sst as any).missing = !sstXml;
-  if (sstXml) for (const si of kids(parseXml(sstXml), 'si')) sst.push(textOf(si));
+  const rich: (string | undefined)[] = [];
+  if (sstXml)
+    for (const si of kids(parseXml(sstXml), 'si')) {
+      rich.push(richOf(si));
+      sst.push(textOf(si));
+    }
 
   const wb = new Workbook();
   wb.sheets = [];
+  readWorkbookKeep(wb, wbNode, relNodes, files, get, resolvePart);
 
   // styles
   const xfStyle: number[] = [];
@@ -208,7 +256,15 @@ export function readXlsx(data: Uint8Array): Workbook {
     const sn = parseXml(stylesXml);
     const numFmts = new Map<number, string>();
     for (const nf of kids(child(sn, 'numFmts'), 'numFmt')) numFmts.set(parseInt(nf.attrs.numFmtId, 10), nf.attrs.formatCode);
-    const fonts = kids(child(sn, 'fonts'), 'font').map((f) => parseFont(f, theme));
+    const fontNodes = kids(child(sn, 'fonts'), 'font');
+    const first = fontNodes[parseInt(kids(child(sn, 'cellXfs'), 'xf')[0]?.attrs.fontId ?? '0', 10)];
+    const base = { name: (first && child(first, 'name')?.attrs.val) || 'Calibri', size: parseFloat((first && child(first, 'sz')?.attrs.val) ?? '') || 11 };
+    if (base.name !== 'Calibri' || base.size !== 11) wb.keep.font = base;
+    const fonts = fontNodes.map((f) => parseFont(f, theme, base));
+    const patterns = kids(child(sn, 'fills'), 'fill').map((f, i) => {
+      const pf = child(f, 'patternFill');
+      return i > 1 && (pf ? !['solid', 'none', undefined].includes(pf.attrs.patternType) : f.children.length) ? toXml(f) : undefined;
+    });
     const fills = kids(child(sn, 'fills'), 'fill').map((f) => {
       const pf = child(f, 'patternFill');
       if (!pf || pf.attrs.patternType !== 'solid') return undefined;
@@ -219,6 +275,7 @@ export function readXlsx(data: Uint8Array): Workbook {
       br: parseBorderSide(child(b, 'right'), theme) ?? parseBorderSide(child(b, 'end'), theme),
       bt: parseBorderSide(child(b, 'top'), theme),
       bb: parseBorderSide(child(b, 'bottom'), theme),
+      diagonal: child(b, 'diagonal')?.attrs.style ? `${b.attrs.diagonalUp ? ` diagonalUp="${esc(b.attrs.diagonalUp)}"` : ''}${b.attrs.diagonalDown ? ` diagonalDown="${esc(b.attrs.diagonalDown)}"` : ''}|${toXml(child(b, 'diagonal')!)}` : undefined,
     }));
     for (const xf of kids(child(sn, 'cellXfs'), 'xf')) {
       const st: CellStyle = {};
@@ -226,12 +283,18 @@ export function readXlsx(data: Uint8Array): Workbook {
       Object.assign(st, fonts[fid] ?? {});
       const fill = fills[parseInt(xf.attrs.fillId ?? '0', 10)];
       if (fill) st.fill = fill;
+      const pattern = patterns[parseInt(xf.attrs.fillId ?? '0', 10)];
+      if (pattern) st.pattern = pattern;
+      const lock = child(xf, 'protection');
+      if (lock?.attrs.locked === '0' || lock?.attrs.locked === 'false') st.unlocked = true;
+      if (lock?.attrs.hidden === '1' || lock?.attrs.hidden === 'true') st.hideFormula = true;
       const bd = borders[parseInt(xf.attrs.borderId ?? '0', 10)];
       if (bd) {
         if (bd.bl) st.bl = bd.bl;
         if (bd.br) st.br = bd.br;
         if (bd.bt) st.bt = bd.bt;
         if (bd.bb) st.bb = bd.bb;
+        if (bd.diagonal) st.diagonal = bd.diagonal;
       }
       const nid = parseInt(xf.attrs.numFmtId ?? '0', 10);
       const code = numFmts.get(nid) ?? BUILTIN_FORMATS[nid];
@@ -245,8 +308,11 @@ export function readXlsx(data: Uint8Array): Workbook {
         const v = al.attrs.vertical;
         if (v === 'top') st.v = 'top';
         else if (v === 'center') st.v = 'middle';
+        const rare = [['horizontal', h, 'fill', 'distributed', 'centerContinuous'], ['vertical', v, 'justify', 'distributed']].filter(([, x, ...all]) => x && all.includes(x)).map(([k, x]) => ` ${k}="${x}"`).join('');
         if (al.attrs.wrapText === '1' || al.attrs.wrapText === 'true') st.wrap = true;
         if (al.attrs.indent) st.indent = parseInt(al.attrs.indent, 10);
+        const more = ['textRotation', 'shrinkToFit', 'readingOrder', 'justifyLastLine'].filter((k) => al.attrs[k] && al.attrs[k] !== '0' && al.attrs[k] !== 'false').map((k) => ` ${k}="${esc(al.attrs[k])}"`).join('');
+        if (rare || more) st.align = rare + more;
       }
       xfStyle.push(wb.styleIndex(st));
     }
@@ -255,8 +321,8 @@ export function readXlsx(data: Uint8Array): Workbook {
       const fill = child(child(d, 'fill'), 'patternFill');
       dxfs.push({
         color: readColor(child(font, 'color'), theme),
-        bold: font && child(font, 'b') ? true : undefined,
-        italic: font && child(font, 'i') ? true : undefined,
+        bold: isOn(child(font, 'b')) || undefined,
+        italic: isOn(child(font, 'i')) || undefined,
         fill: readColor(child(fill, 'bgColor'), theme) ?? readColor(child(fill, 'fgColor'), theme),
       });
     }
@@ -264,9 +330,14 @@ export function readXlsx(data: Uint8Array): Workbook {
 
   // sheets
   const sheetNodes = kids(child(wbNode, 'sheets'), 'sheet');
-  const parsedSheets: { sheet: Sheet; xml: XNode; path: string }[] = [];
+  const parsedSheets: { sheet: Sheet; xml: XNode; src: string; path: string }[] = [];
+  const byIndex: (Sheet | undefined)[] = []; // names count chart sheets too
   for (const sn of sheetNodes) {
     const rid = sn.attrs['r:id'] ?? sn.attrs.id;
+    if (/\/(chartsheet|dialogsheet|xlMacrosheet|xlIntlMacrosheet)$/.test(relTypes.get(rid) ?? '')) {
+      byIndex.push(undefined);
+      continue;
+    }
     let target = rels.get(rid) ?? '';
     if (target.startsWith('/')) target = target.slice(1);
     else if (!target.startsWith('xl/')) target = 'xl/' + target;
@@ -274,18 +345,19 @@ export function readXlsx(data: Uint8Array): Workbook {
     // keep the file's spelling for now so formulas still match; normalizeSheetNames fixes both below
     const raw = sn.attrs.name || 'Sheet';
     const sheet = wb.addSheet(wb.sheetByName(raw) ? wb.uniqueSheetName(cleanSheetName(raw)) : raw);
+    byIndex.push(sheet);
     sheet.hidden = sn.attrs.state === 'hidden' || sn.attrs.state === 'veryHidden';
-    if (xml) parsedSheets.push({ sheet, xml: parseXml(xml), path: target });
+    if (xml) parsedSheets.push({ sheet, xml: parseXml(xml), src: xml, path: target });
   }
   if (!wb.sheets.length) wb.addSheet('Sheet1');
   if (wb.sheets.every((s) => s.hidden)) wb.sheets[0].hidden = false;
 
   const pr = child(wbNode, 'workbookPr')?.attrs.date1904;
   const date1904 = pr === '1' || pr === 'true';
-  const legacyOf = new Map<Sheet, Cell[]>();
-  for (const { sheet, xml, path } of parsedSheets) {
-    const legacy: Cell[] = []; // formulas without the array mark
-    readSheet(wb, sheet, xml, sst, xfStyle, dxfs, theme, date1904 ? xfIsDate : null, legacy);
+  const legacyOf = new Map<Sheet, Legacy[]>();
+  for (const { sheet, xml, src, path } of parsedSheets) {
+    const legacy: Legacy[] = []; // formulas without the array mark
+    readSheet(wb, sheet, xml, sst, rich, xfStyle, dxfs, theme, date1904 ? xfIsDate : null, legacy);
     legacyOf.set(sheet, legacy);
     readSheetExtras(sheet, xml, path, get);
     try {
@@ -293,21 +365,23 @@ export function readXlsx(data: Uint8Array): Workbook {
       const relXml = get(`${path.slice(0, slash)}/_rels/${path.slice(slash + 1)}.rels`);
       readSheetCharts(wb, sheet, xml, relXml ? kids(parseXml(relXml), 'Relationship') : [], resolvePart, path, get);
     } catch {
-      /* a chart that cannot be read is skipped, the cells still open */
+      /* a chart that cannot be read is kept as it is, the cells still open */
     }
+    readSheetKeep(wb, sheet, xml, src, path, xfStyle, files, get, resolvePart);
+    for (const ch of sheet.charts) delete ch.anchor;
   }
 
   // defined names
   for (const dn of kids(child(wbNode, 'definedNames'), 'definedName')) {
     const name = dn.attrs.name;
-    if (!name || name.startsWith('_xlnm') || dn.attrs.hidden === '1') continue;
+    if (!name || (/^_xlnm\./i.test(name) && !/^_xlnm\.Print_(Area|Titles)$/i.test(name)) || dn.attrs.function === '1') continue;
     const local = dn.attrs.localSheetId;
-    const scope = local === undefined ? undefined : wb.sheets[parseInt(local, 10)]?.id;
+    const scope = local === undefined ? undefined : byIndex[parseInt(local, 10)]?.id;
     if (local !== undefined && scope === undefined) continue; // points at a sheet that does not exist
     const key = (scope === undefined ? '' : scope + '!') + name.toLowerCase();
-    if (!wb.names.has(key)) wb.setName(name, stripXlfn(dn.text.replace(/^=/, '')), scope);
+    if (!wb.names.has(key)) wb.setName(name, stripXlfn(dn.text.replace(/^=/, '')), scope, dn.attrs.hidden === '1' || dn.attrs.hidden === 'true');
   }
-  for (const { sheet } of parsedSheets) for (const cell of legacyOf.get(sheet) ?? []) if (/[:\w]/.test(cell.f!)) cell.f = markSingle(cell.f!, wb, sheet);
+  for (const { sheet } of parsedSheets) for (const { cell, r, c } of legacyOf.get(sheet) ?? []) if (cell.f !== undefined && /[:\w]/.test(cell.f)) cell.f = markSingle(cell.f, wb, sheet, { r, c });
   normalizeSheetNames(wb);
   wb.rebuildDeps();
   wb.recalcAll();
@@ -315,21 +389,52 @@ export function readXlsx(data: Uint8Array): Workbook {
   return wb;
 }
 
+/** SINGLE(x) in files is @x in Sheetly. */
+function readSingles(f: string): string {
+  const close = (from: number) => {
+    let depth = 0;
+    let q = '';
+    for (let i = from; i < f.length; i++) {
+      const ch = f[i];
+      if (q) q = ch === q ? '' : q;
+      else if (ch === '"' || ch === "'") q = ch;
+      else if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) return i;
+    }
+    return -1;
+  };
+  for (let at = f.lastIndexOf('SINGLE('); at >= 0; at = at ? f.lastIndexOf('SINGLE(', at - 1) : -1) {
+    if (/[\w."]/.test(f[at - 1] ?? '')) continue;
+    const end = close(at + 6);
+    if (end < 0) continue;
+    const inner = f.slice(at + 7, end);
+    // one name, reference or call needs no brackets
+    const head = /^[\w.$!:]*/.exec(inner)![0].length;
+    const alone = head === inner.length || (inner[head] === '(' && close(at + 7 + head) === end - 1);
+    f = f.slice(0, at) + '@' + (alone ? inner : `(${inner})`) + f.slice(end + 1);
+  }
+  return f;
+}
+
+/** Take the file's prefixes off new functions. A formula with one Sheetly does not know stays as it is, so nothing is lost on saving. */
 function stripXlfn(f: string): string {
-  return f
+  if (!f.includes('_xl')) return f;
+  for (const m of f.matchAll(/_xlfn\.(?:_xlws\.|_xludf\.)?([A-Za-z0-9.]+)\s*\(/g)) if (!XLFN.has(m[1].toUpperCase()) && m[1] !== 'SINGLE' && m[1] !== 'ANCHORARRAY') return f;
+  const plain = f
     .replace(/_xlfn\.|_xlws\.|_xlpm\./g, '')
-    .replace(/\bANCHORARRAY\(([^()]*)\)/g, '$1#')
-    .replace(/\bSINGLE\(([^()]*)\)/g, '@$1');
+    .replace(/_xludf\.([A-Za-z0-9.]+)(?=\()/g, (all, name: string) => (FUNCS.has(name.toUpperCase()) ? name : all))
+    .replace(/\bANCHORARRAY\(([^()]*)\)/g, '$1#');
+  return readSingles(plain);
 }
 
 /** A formula saved without the array mark follows older rules: a range means the cell in the same row. "@" keeps that. */
-function markSingle(f: string, wb: Workbook, sheet: Sheet): string {
-  if (f.startsWith('@')) return f;
+function markSingle(f: string, wb: Workbook, sheet: Sheet, at: { r: number; c: number }): string {
   try {
-    const ast = parseFormula(f);
+    const plain = parseFormula(f);
+    const ast = wb.bindTables(plain, sheet, at.r, at.c);
     if (ast.k === 'call' && FUNCS.get(ast.name)?.array) return f;
     if (!arrayish(ast, rangeNames(wb, sheet))) return f;
-    return ast.k === 'range' || ast.k === 'name' ? '@' + f : `@(${f})`;
+    return plain.k === 'range' || plain.k === 'name' || plain.k === 'sref' ? '@' + f : `@(${f})`;
   } catch {
     return f;
   }
@@ -414,13 +519,13 @@ function readSheetExtras(sheet: Sheet, root: XNode, path: string, get: (name: st
     const v: DataValidation = { rects, attrs };
     const f1 = child(d, 'formula1')?.text;
     const f2 = child(d, 'formula2')?.text;
-    if (f1 !== undefined) v.f1 = f1;
-    if (f2 !== undefined) v.f2 = f2;
+    if (f1 !== undefined) v.f1 = readRule(f1);
+    if (f2 !== undefined) v.f2 = readRule(f2);
     sheet.validations.push(v);
   }
 }
 
-function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfStyle: number[], dxfs: any[], theme: string[], shiftDates: boolean[] | null, legacy: Cell[]): void {
+function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], rich: (string | undefined)[], xfStyle: number[], dxfs: any[], theme: string[], shiftDates: boolean[] | null, legacy: Legacy[]): void {
   const tab = child(child(root, 'sheetPr'), 'tabColor');
   const tc = readColor(tab, theme);
   if (tc) sheet.tabColor = tc;
@@ -480,13 +585,19 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
       const fNode = child(c, 'f');
       const vNode = child(c, 'v');
       let v: Value = null;
+      let runs: string | undefined;
       const vt = vNode?.text ?? '';
       if (t === 's') {
         if ((sst as any).missing) throw new Error('Not a valid .xlsx file (shared strings part is missing).');
         v = sst[parseInt(vt, 10)] ?? '';
+        runs = rich[parseInt(vt, 10)];
       }
       else if (t === 'str') v = vt;
-      else if (t === 'inlineStr') v = textOf(child(c, 'is') ?? { tag: 'is', attrs: {}, children: [], text: '' });
+      else if (t === 'inlineStr') {
+        const is = child(c, 'is') ?? { tag: 'is', attrs: {}, children: [], text: '' };
+        v = textOf(is);
+        runs = richOf(is);
+      }
       else if (t === 'b') v = vt === '1';
       else if (t === 'e') v = errFromCode(vt) ?? E.VALUE;
       else if (t === 'd') {
@@ -516,11 +627,13 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
       }
       if (v === null && f === undefined && s === undefined) continue;
       const cell: Cell = { v, s: s || undefined };
+      if (runs && f === undefined) cell.rich = runs;
       if (f !== undefined) {
         cell.f = f;
+        if (v !== null && readsOtherBook(f)) cell.last = v;
         const ref = fNode!.attrs.t === 'array' ? parseRect(fNode!.attrs.ref ?? '') : null;
         if (ref) arrays.push(ref);
-        else if (fNode!.attrs.t !== 'array') legacy.push(cell);
+        else if (fNode!.attrs.t !== 'array') legacy.push({ cell, r, c: col });
       }
       sheet.cells.set(cellKey(r, col), cell);
       if (r > sheet.maxRow) sheet.maxRow = r;
@@ -557,7 +670,7 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
       if (dx) base.style = { color: dx.color, fill: dx.fill, bold: dx.bold, italic: dx.italic };
       if (rule.attrs.stopIfTrue === '1' || rule.attrs.stopIfTrue === 'true') base.stop = true;
       // Formulas are written for the first range's first cell, so each extra range gets its own offset.
-      const fs = kids(rule, 'formula').map((x) => shiftFormula(stripXlfn(x.text), rect.r1 - rects[0].r1, rect.c1 - rects[0].c1));
+      const fs = kids(rule, 'formula').map((x) => shiftFormula(readRule(x.text), rect.r1 - rects[0].r1, rect.c1 - rects[0].c1));
       const on = (v: string | undefined) => v === '1' || v === 'true';
       switch (rule.attrs.type) {
         case 'cellIs': {
@@ -604,6 +717,9 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
           if (colors.length < 2) continue;
           base.type = 'scale';
           base.colors = colors;
+          const points = kids(cs, 'cfvo').map((x) => ({ type: (x.attrs.type ?? 'num') as CFPoint['type'], ...(x.attrs.val !== undefined ? { val: x.attrs.type === 'formula' ? shiftFormula(readRule(x.attrs.val), rect.r1 - rects[0].r1, rect.c1 - rects[0].c1) : x.attrs.val } : {}) }));
+          const usual = points.every((q, k) => (k === 0 ? q.type === 'min' : k === points.length - 1 ? q.type === 'max' : q.type === 'percentile' && q.val === '50'));
+          if (points.length === colors.length && !usual) base.points = points;
           break;
         }
         case 'dataBar': {
@@ -630,6 +746,8 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
           if (!fs[0]) continue;
           base.type = 'formula';
           base.v1 = fs[0];
+          // a cell with an error is not blank either
+          if (rule.attrs.type === 'notContainsBlanks') base.v1 = `IFERROR(${fs[0]},TRUE)`;
       }
       sheet.cf.push(base);
     }
@@ -640,6 +758,9 @@ function readSheet(wb: Workbook, sheet: Sheet, root: XNode, sst: string[], xfSty
 
 // ---------------- writing ----------------
 
+/** Stands in for a link whose part was missing, so the other links keep their numbers. */
+const EMPTY_LINK = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>';
+
 /** Tells Excel that a cell's array formula is a dynamic (spilling) one. */
 const METADATA_XML =
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">' +
@@ -647,22 +768,145 @@ const METADATA_XML =
   '<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>' +
   '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>';
 
-const XLFN = new Set(['IFS', 'CONCAT', 'TEXTJOIN', 'MAXIFS', 'MINIFS', 'SWITCH', 'XLOOKUP', 'XMATCH', 'IFNA', 'DAYS', 'NUMBERVALUE', 'XOR', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P',
+const XLFN = new Set(['AGGREGATE', 'IFS', 'CONCAT', 'TEXTJOIN', 'MAXIFS', 'MINIFS', 'SWITCH', 'XLOOKUP', 'XMATCH', 'IFNA', 'DAYS', 'NUMBERVALUE', 'XOR', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P',
   'CEILING.MATH', 'FLOOR.MATH', 'PERCENTILE.INC', 'PERCENTILE.EXC', 'QUARTILE.INC', 'QUARTILE.EXC', 'PERCENTRANK.INC', 'PERCENTRANK.EXC', 'RANK.EQ', 'RANK.AVG', 'MODE.SNGL',
   'COVARIANCE.P', 'COVARIANCE.S', 'FORECAST.LINEAR', 'NORM.DIST', 'NORM.S.DIST', 'NORM.INV', 'NORM.S.INV', 'BINOM.DIST', 'POISSON.DIST',
   'UNICHAR', 'UNICODE', 'TEXTBEFORE', 'TEXTAFTER', 'TEXTSPLIT', 'ISOWEEKNUM', 'ISFORMULA', 'FORMULATEXT', 'SHEETS', 'LET',
   'SEQUENCE', 'RANDARRAY', 'FILTER', 'SORT', 'SORTBY', 'UNIQUE', 'TAKE', 'DROP', 'CHOOSEROWS', 'CHOOSECOLS', 'VSTACK', 'HSTACK', 'TOCOL', 'TOROW',
 ]);
 
+/** Does the result of the formula at this cell reach into a table? */
+function spillInTable(wb: Workbook, sheet: Sheet, r: number, c: number): boolean {
+  const size = sheet.tables.length ? wb.spillSize(sheet, r, c) : undefined;
+  return !!size && sheet.tables.some(({ rect: t }) => r <= t.r2 && r + size.rows > t.r1 && c <= t.c2 && c + size.cols > t.c1);
+}
+
+/** R, C, R2C2 and R2x mean rows and columns to Excel. A name like that makes it refuse the file. */
+const LIKE_R1C1 = /^(r\d*(c\d*)?|c\d*r?)$|^(r\d+c?|r?c\d+|r\d+c\d+)[a-z_]/i;
+
+/** Functions whose arguments come in pairs after the first few. */
+const PAIRED: Record<string, (n: number) => boolean> = {
+  SUMIFS: (n) => n % 2 === 1, AVERAGEIFS: (n) => n % 2 === 1, MAXIFS: (n) => n % 2 === 1, MINIFS: (n) => n % 2 === 1,
+  COUNTIFS: (n) => n % 2 === 0, IFS: (n) => n % 2 === 0, SORTBY: (n) => n === 2 || n % 2 === 1, SWITCH: (n) => n > 2,
+};
+/** Arguments that must be cells, not a value. */
+const first = (i: number) => i === 0;
+const firstOrThird = (i: number) => i === 0 || i === 2;
+const firstAndOdd = (i: number) => i === 0 || i % 2 === 1;
+const second = (i: number) => i === 1;
+const NEEDS_CELLS: Record<string, (i: number) => boolean> = {
+  COUNTBLANK: first, COUNTIF: first, ROW: first, COLUMN: first, OFFSET: first, ISFORMULA: first, FORMULATEXT: first, SUMIF: firstOrThird, AVERAGEIF: firstOrThird,
+  SUMIFS: firstAndOdd, AVERAGEIFS: firstAndOdd, MAXIFS: firstAndOdd, MINIFS: firstAndOdd, COUNTIFS: (i) => i % 2 === 0,
+  AGGREGATE: (i) => i > 1,
+  RANK: second, 'RANK.EQ': second, 'RANK.AVG': second, SUBTOTAL: (i) => i > 0,
+};
+const GIVES_CELLS = new Set(['IF', 'IFS', 'SWITCH', 'INDEX', 'OFFSET', 'INDIRECT', 'CHOOSE', 'XLOOKUP', 'LET', 'TAKE', 'DROP', 'SINGLE', 'ANCHORARRAY', '_RANGE', '_ISECT', '_UNION']);
+const canBeCells = (n: Node): boolean =>
+  n.k === 'ref' || n.k === 'range' || n.k === 'name' || n.k === 'sref' || (n.k === 'err' && n.v.code === '#REF!') || (n.k === 'call' && (GIVES_CELLS.has(n.name) || !FUNCS.has(n.name)));
+
+/** One function call Excel cannot read makes it refuse the whole file, even when the formula only shows an error. */
+function refusedByExcel(n: Node & { k: 'call' }): boolean {
+  const def = FUNCS.get(n.name);
+  if (!def) return false;
+  const count = n.args.length;
+  if (count < def.min || count > Math.min(def.max, 255) || PAIRED[n.name]?.(count) === false) return true;
+  if (n.name === 'LET') {
+    const names = n.args.slice(0, -1).filter((_, i) => i % 2 === 0).map((a) => (a.k === 'name' ? a.name.toLowerCase() : null));
+    return count % 2 === 0 || names.includes(null) || new Set(names).size < names.length;
+  }
+  const cells = n.name === 'AGGREGATE' && count < 5 ? undefined : NEEDS_CELLS[n.name]; // up to four may be the version for arrays
+  return !!cells && n.args.some((a, i) => cells(i) && !canBeCells(a));
+}
+/** The calls of a formula in the order they are written, each with whether Excel refuses it. */
+function callsOf(f: string): { name: string; bad: boolean; one: boolean }[] {
+  const out: { name: string; bad: boolean; one: boolean }[] = [];
+  const walk = (n: Node): void => {
+    if (n.k === 'call') {
+      if (n.name !== 'SINGLE' && n.name !== 'ANCHORARRAY' && n.name[0] !== '_') out.push({ name: n.name, bad: refusedByExcel(n), one: n.args.length === 1 });
+      n.args.forEach(walk);
+    } else if (n.k === 'bin') {
+      const right: Node[] = [];
+      let cur: Node = n;
+      while (cur.k === 'bin') {
+        right.push(cur.r);
+        cur = cur.l;
+      }
+      walk(cur);
+      while (right.length) walk(right.pop()!);
+    } else if (n.k === 'un' || n.k === 'pct') walk(n.x);
+  };
+  try {
+    walk(parseFormula(f));
+  } catch {
+    return [];
+  }
+  return out;
+}
+/** Where the bracket of the function at toks[i] closes. */
+function closing(toks: Token[], i: number): number {
+  let depth = 0;
+  for (let j = i + 1; j < toks.length; j++) {
+    if (toks[j].kind === 'lparen') depth++;
+    else if (toks[j].kind === 'rparen' && --depth === 0) return j;
+  }
+  return -1;
+}
+
+const MAX_FORMULA = 8192;
+let linkCount = 0; // other workbooks the file being written links to
+const KEPT_RULE = 'sheetly:';
+/** Rules and lists may not hold {1,2} or Table1[Column] in Excel. As a text the formula stays in the file and does nothing there. */
+function ruleText(f: string, renamed?: Map<string, string>): string {
+  const bad = tokenize(f).some((t) => t.kind === 'lbrace' || t.kind === 'sref');
+  return bad ? `"${KEPT_RULE}${f.replace(/"/g, '""')}"` : addXlfn(f, renamed);
+}
+const readRule = (f: string): string => (f.startsWith('"' + KEPT_RULE) && f.endsWith('"') ? f.slice(KEPT_RULE.length + 1, -1).replace(/""/g, '"') : stripXlfn(f));
+
 /** Formula text for the file: adds _xlfn. prefixes and applies renamed defined names. */
 function addXlfn(f: string, renamed?: Map<string, string>): string {
+  if (f.includes('_xlfn.')) return f; // already as the file wants it
   let out = '';
   let pos = 0;
   const toks = tokenize(f);
   const vars = letNames(f);
+  const calls = f.includes('(') ? callsOf(f) : [];
+  const ones = new Set<number>(); // closing brackets that need the second argument Excel asks for
+  let at = 0;
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i];
-    if (t.start < pos) continue; // already written
+    if (t.start < pos) {
+      if (t.kind === 'func') at++;
+      continue; // already written
+    }
+    const call = t.kind === 'func' && calls[at]?.name === t.text.toUpperCase() ? calls[at] : undefined;
+    if (t.kind === 'func') at++;
+    if (call?.bad) {
+      out += f.slice(pos, t.start) + '_xludf.' + t.text; // opens in Excel, as a function it does not know
+      pos = t.end;
+      continue;
+    }
+    if (call?.one && (call.name === 'CEILING' || call.name === 'FLOOR')) ones.add(closing(toks, i));
+    if (ones.has(i)) {
+      out += f.slice(pos, t.start) + ',1';
+      pos = t.start;
+      continue;
+    }
+    if (t.kind === 'ref' && /^\d+:\$?\d+$/.test(f.slice(t.start, t.end)) && toks[i - 1]?.text === '+' && (i < 2 || /^[-+*/^&=<>(,;]|^[<>]=$|^<>$/.test(toks[i - 2].text))) {
+      out += f.slice(pos, t.start) + '(' + f.slice(t.start, t.end) + ')'; // Excel refuses +2:3, but reads +(2:3)
+      pos = t.end;
+      continue;
+    }
+    const book = t.kind === 'ref' && /^\[(\d+)\]/.exec(t.sheet ?? '');
+    if (book && !(Number(book[1]) >= 1 && Number(book[1]) <= linkCount)) {
+      out += f.slice(pos, t.start) + '#REF!'; // a link this file does not have
+      pos = t.end;
+      continue;
+    }
+    if (t.kind === 'num' && (!Number.isFinite(Number(t.text)) || (Number(t.text) === 0 && /[1-9].*e/i.test(t.text)))) {
+      out += f.slice(pos, t.start) + (Number(t.text) ? '#NUM!' : '0');
+      pos = t.end;
+      continue;
+    }
     if (t.kind === 'func' && XLFN.has(t.text.toUpperCase())) {
       const up = t.text.toUpperCase();
       out += f.slice(pos, t.start) + '_xlfn.' + (up === 'FILTER' || up === 'SORT' ? '_xlws.' : '') + t.text;
@@ -678,11 +922,13 @@ function addXlfn(f: string, renamed?: Map<string, string>): string {
       let j = i + 1;
       while (toks[j]?.kind === 'ws') j++;
       if (toks[j]?.kind === 'func') j++;
-      if (toks[j]?.kind === 'lparen') {
+      const shut = toks[j]?.kind === 'lbrace' ? 'rbrace' : 'rparen';
+      if (toks[j]?.kind === 'lparen' || shut === 'rbrace') {
+        const start = toks[j].kind;
         let depth = 0;
         for (; j < toks.length; j++) {
-          if (toks[j].kind === 'lparen') depth++;
-          else if (toks[j].kind === 'rparen' && --depth === 0) break;
+          if (toks[j].kind === start) depth++;
+          else if (toks[j].kind === shut && --depth === 0) break;
         }
       }
       const end = toks[Math.min(j, toks.length - 1)].end;
@@ -690,6 +936,9 @@ function addXlfn(f: string, renamed?: Map<string, string>): string {
       pos = end;
     } else if (t.kind === 'name' && renamed?.has(t.text.toLowerCase())) {
       out += f.slice(pos, t.start) + renamed.get(t.text.toLowerCase());
+      pos = t.end;
+    } else if ((t.kind === 'name' || (t.kind === 'func' && !FUNCS.has(t.text.toUpperCase()))) && LIKE_R1C1.test(t.text)) {
+      out += f.slice(pos, t.start) + '_xlpm.' + t.text; // opens, and comes back as it was
       pos = t.end;
     }
   }
@@ -748,6 +997,7 @@ interface SheetExtras {
   drawingXml?: string;
   drawingRels?: string;
   charts: string[]; // chart part xml, numbered from firstChart
+  tables: string[]; // table part xml, numbered from firstTable
 }
 
 function commentParts(notes: CellComment[], firstBlock: number): { commentsXml: string; vmlXml: string; blocks: number } {
@@ -775,7 +1025,7 @@ function commentParts(notes: CellComment[], firstBlock: number): { commentsXml: 
   };
 }
 
-function sheetExtras(wb: Workbook, sheet: Sheet, index: number, firstBlock: number, firstChart: number): SheetExtras {
+function sheetExtras(wb: Workbook, sheet: Sheet, index: number, firstBlock: number, firstChart: number, firstTable: number, formula: (f: string) => string): SheetExtras {
   const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   const relList: string[] = [];
   const addRel = (type: string, target: string, external = false) => {
@@ -789,8 +1039,8 @@ function sheetExtras(wb: Workbook, sheet: Sheet, index: number, firstBlock: numb
     for (const v of sheet.validations) {
       const attrs = DV_ATTRS.filter((k) => v.attrs[k] !== undefined).map((k) => ` ${k}="${esc(v.attrs[k]).replace(BAD_ATTR, '')}"`).join('');
       before += `<dataValidation${attrs} sqref="${v.rects.map(rectText).join(' ')}">`;
-      if (v.f1 !== undefined) before += `<formula1>${escText(v.f1)}</formula1>`;
-      if (v.f2 !== undefined) before += `<formula2>${escText(v.f2)}</formula2>`;
+      if (v.f1 !== undefined) before += `<formula1>${escText(ruleText(v.f1))}</formula1>`;
+      if (v.f2 !== undefined) before += `<formula2>${escText(ruleText(v.f2))}</formula2>`;
       before += '</dataValidation>';
     }
     before += '</dataValidations>';
@@ -808,12 +1058,12 @@ function sheetExtras(wb: Workbook, sheet: Sheet, index: number, firstBlock: numb
     }
     before += '</hyperlinks>';
   }
-  const out: SheetExtras = { beforeMargins: before, afterMargins: '', rels: '', blocks: 0, charts: [] };
-  if (sheet.charts.length) {
+  const out: SheetExtras = { beforeMargins: before, afterMargins: '', rels: '', blocks: 0, charts: [], tables: [] };
+  if (sheet.charts.length || sheet.keep.drawings?.length) {
     const d = drawingParts(sheet, firstChart);
     out.drawingXml = d.drawing;
     out.drawingRels = d.rels;
-    out.charts = sheet.charts.map((ch) => chartXml(wb, ch));
+    out.charts = [...sheet.charts.map((ch) => chartRaw(ch) ?? chartXml(wb, ch)), ...d.kept];
     out.afterMargins += `<drawing r:id="${addRel('drawing', `../drawings/drawing${index}.xml`)}"/>`;
   }
   // one note per cell, in row then column order
@@ -828,6 +1078,11 @@ function sheetExtras(wb: Workbook, sheet: Sheet, index: number, firstBlock: numb
     addRel('comments', `../comments${index}.xml`);
     out.afterMargins += `<legacyDrawing r:id="${addRel('vmlDrawing', `../drawings/vmlDrawing${index}.vml`)}"/>`;
   }
+  if (sheet.tables.length) {
+    out.tables = sheet.tables.map((t, i) => tableXml(wb, sheet, t, firstTable + i, formula));
+    out.afterMargins += `<tableParts count="${out.tables.length}">${out.tables.map((_t, i) => `<tablePart r:id="${addRel('table', `../tables/table${firstTable + i}.xml`)}"/>`).join('')}</tableParts>`;
+  }
+  if (sheet.keep.sparklines) out.afterMargins += `<extLst>${sheet.keep.sparklines}</extLst>`;
   if (relList.length) out.rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relList.join('')}</Relationships>`;
   return out;
 }
@@ -849,8 +1104,12 @@ function num(n: number): string {
 }
 
 export function writeXlsx(wb: Workbook): Uint8Array {
+  linkCount = wb.keep.links?.length ?? 0;
+  // with the file's own theme, "minor" may be another font than Calibri
+  const scheme = wb.keep.theme || wb.keep.font ? '' : '<scheme val="minor"/>';
   // ----- styles -----
-  const fonts: string[] = ['<font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font>'];
+  const baseFont = wb.baseFont;
+  const fonts: string[] = [`<font><sz val="${baseFont.size}"/><color theme="1"/><name val="${esc(baseFont.name)}"/><family val="2"/>` + scheme + '</font>'];
   const fontIdx = new Map<string, number>([[fonts[0], 0]]);
   const fills: string[] = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>'];
   const fillIdx = new Map<string, number>();
@@ -880,21 +1139,26 @@ export function writeXlsx(wb: Workbook): Uint8Array {
     if (st.bold) fx += '<b/>';
     if (st.italic) fx += '<i/>';
     if (st.strike) fx += '<strike/>';
-    if (st.underline) fx += '<u/>';
-    fx += `<sz val="${st.size ?? 11}"/>`;
+    const more = st.fontMore ?? '';
+    if (st.underline && !/<u\b/.test(more)) fx += '<u/>';
+    if (st.underline) fx += /<u\b[^>]*>/.exec(more)?.[0] ?? '';
+    fx += /<vertAlign\b[^>]*>/.exec(more)?.[0] ?? '';
+    fx += `<sz val="${st.size ?? baseFont.size}"/>`;
     const fc = hex6(st.color);
     fx += fc ? `<color rgb="${fc}"/>` : '<color theme="1"/>';
-    fx += `<name val="${esc(st.font ?? 'Calibri')}"/><family val="2"/>`;
-    if (!st.font) fx += '<scheme val="minor"/>';
+    fx += `<name val="${esc(st.font ?? baseFont.name)}"/><family val="2"/>`;
+    if (!st.font) fx += scheme;
     fx += '</font>';
     const fontId = intern(fonts, fontIdx, fx);
     // fill
     let fillId = 0;
     const fcol = hex6(st.fill);
     if (fcol) fillId = intern(fills, fillIdx, `<fill><patternFill patternType="solid"><fgColor rgb="${fcol}"/><bgColor indexed="64"/></patternFill></fill>`);
+    else if (st.pattern) fillId = intern(fills, fillIdx, st.pattern);
+    const [diagAttrs, diag] = st.diagonal?.split('|') ?? ['', '<diagonal/>'];
     // border
-    const side = (tag: string, b?: Border) => (b ? `<${tag} style="${b.style}"><color rgb="${hex6(b.color) ?? 'FF000000'}"/></${tag}>` : `<${tag}/>`);
-    const bx = `<border>${side('left', st.bl)}${side('right', st.br)}${side('top', st.bt)}${side('bottom', st.bb)}<diagonal/></border>`;
+    const side = (tag: string, b?: Border) => (b ? `<${tag} style="${b.as && BORDER_MAP[b.as] === b.style ? b.as : b.style}"><color rgb="${hex6(b.color) ?? 'FF000000'}"/></${tag}>` : `<${tag}/>`);
+    const bx = `<border${diagAttrs}>${side('left', st.bl)}${side('right', st.br)}${side('top', st.bt)}${side('bottom', st.bb)}${diag}</border>`;
     const borderId = intern(borders, borderIdx, bx);
     // number format
     let nid = 0;
@@ -916,14 +1180,23 @@ export function writeXlsx(wb: Workbook): Uint8Array {
     if (fontId) xf += ' applyFont="1"';
     if (fillId) xf += ' applyFill="1"';
     if (borderId) xf += ' applyBorder="1"';
-    if (st.h || st.v || st.wrap || st.indent) {
-      xf += ' applyAlignment="1"><alignment';
-      if (st.h) xf += ` horizontal="${st.h}"`;
-      if (st.v) xf += ` vertical="${st.v === 'middle' ? 'center' : st.v}"`;
-      if (st.wrap) xf += ' wrapText="1"';
-      if (st.indent) xf += ` indent="${st.indent}"`;
-      xf += '/></xf>';
-    } else xf += '/>';
+    let inner = '';
+    if (st.h || st.v || st.wrap || st.indent || st.align) {
+      xf += ' applyAlignment="1"';
+      inner = '<alignment';
+      // a rarer alignment from the file stays as long as nobody picked another one
+      const align = (st.align ?? '').replace(/ horizontal="(\w+)"/, (m, x) => (x === 'centerContinuous' ? (st.h === 'center' ? m : '') : st.h ? '' : m)).replace(/ vertical="\w+"/, (m) => (st.v ? '' : m));
+      if (st.h && !align.includes(' horizontal=')) inner += ` horizontal="${st.h}"`;
+      if (st.v) inner += ` vertical="${st.v === 'middle' ? 'center' : st.v}"`;
+      if (st.wrap) inner += ' wrapText="1"';
+      if (st.indent) inner += ` indent="${st.indent}"`;
+      inner += align + '/>';
+    }
+    if (st.unlocked || st.hideFormula) {
+      xf += ' applyProtection="1"';
+      inner += `<protection${st.unlocked ? ' locked="0"' : ''}${st.hideFormula ? ' hidden="1"' : ''}/>`;
+    }
+    xf += inner ? `>${inner}</xf>` : '/>';
     const idx = xfs.length;
     xfs.push(xf);
     xfMap.set(si, idx);
@@ -933,12 +1206,13 @@ export function writeXlsx(wb: Workbook): Uint8Array {
   // ----- shared strings -----
   const sstList: string[] = [];
   const sstIdx = new Map<string, number>();
-  const sstOf = (s: string) => {
-    let i = sstIdx.get(s);
+  const sstOf = (s: string, runs?: string) => {
+    const xml = `<si>${runs ?? `<t xml:space="preserve">${escText(s)}</t>`}</si>`;
+    let i = sstIdx.get(xml);
     if (i === undefined) {
       i = sstList.length;
-      sstList.push(s);
-      sstIdx.set(s, i);
+      sstList.push(xml);
+      sstIdx.set(xml, i);
     }
     return i;
   };
@@ -965,13 +1239,15 @@ export function writeXlsx(wb: Workbook): Uint8Array {
   const extras: SheetExtras[] = [];
   let vmlBlock = 1;
   let chartNo = 1;
+  let tableNo = 1;
   wb.sheets.forEach((sheet, sheetIdx) => {
     const rect = sheet.usedRect();
     let x = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">';
     const tabRgb = hex6(sheet.tabColor);
-    if (tabRgb) x += `<sheetPr><tabColor rgb="${tabRgb}"/></sheetPr>`;
+    const keep = sheet.keep;
+    if (tabRgb || keep.props) x += `<sheetPr>${tabRgb ? `<tabColor rgb="${tabRgb}"/>` : ''}${keep.props ?? ''}</sheetPr>`;
     x += `<dimension ref="${rect ? rectText(rect) : 'A1'}"/>`;
-    x += '<sheetViews><sheetView workbookViewId="0"' + (sheet.showGrid ? '' : ' showGridLines="0"') + (sheet === wb.sheets[0] ? ' tabSelected="1"' : '') + '>';
+    x += '<sheetViews><sheetView workbookViewId="0"' + (sheet.showGrid ? '' : ' showGridLines="0"') + (sheet === wb.sheets[0] ? ' tabSelected="1"' : '') + (keep.view ?? '') + '>';
     if (sheet.freezeRows || sheet.freezeCols) {
       const tl = a1(sheet.freezeRows, sheet.freezeCols);
       const pane = sheet.freezeRows && sheet.freezeCols ? 'bottomRight' : sheet.freezeRows ? 'bottomLeft' : 'topRight';
@@ -979,25 +1255,13 @@ export function writeXlsx(wb: Workbook): Uint8Array {
     }
     x += '</sheetView></sheetViews>';
     const defColAttr = sheet.cols.def !== 64 ? ` defaultColWidth="${num(Math.min(Math.round(((sheet.cols.def - 5) / 7) * 1e6) / 1e6, MAX_COL_WIDTH))}"` : '';
-    x += `<sheetFormatPr${defColAttr} defaultRowHeight="${num(Math.min(sheet.rows.def * 0.75, MAX_ROW_POINTS))}"/>`;
-    // columns: group consecutive equal widths
-    const colIdxs = Array.from(sheet.cols.sizes.keys()).sort((a, b) => a - b);
-    if (colIdxs.length) {
-      x += '<cols>';
-      let i = 0;
-      while (i < colIdxs.length) {
-        let j = i;
-        while (j + 1 < colIdxs.length && colIdxs[j + 1] === colIdxs[j] + 1 && sheet.cols.sizes.get(colIdxs[j + 1]) === sheet.cols.sizes.get(colIdxs[i])) j++;
-        const px = sheet.cols.sizes.get(colIdxs[i])!;
-        if (px === 0) x += `<col min="${colIdxs[i] + 1}" max="${colIdxs[j] + 1}" width="9.140625" hidden="1" customWidth="1"/>`;
-        else x += `<col min="${colIdxs[i] + 1}" max="${colIdxs[j] + 1}" width="${num(Math.max(0, Math.min(Math.round(((px - 5) / 7) * 1e6) / 1e6, MAX_COL_WIDTH)))}" customWidth="1"/>`;
-        i = j + 1;
-      }
-      x += '</cols>';
-    }
+    x += `<sheetFormatPr${defColAttr} defaultRowHeight="${num(Math.min(sheet.rows.def * 0.75, MAX_ROW_POINTS))}"${keep.format ?? ''}${outlineAttrs(sheet)}/>`;
+    x += colsXml(sheet, styleXf, num, MAX_COL_WIDTH);
     // rows
-    const keys = Array.from(sheet.cells.keys()).sort((a, b) => a - b);
+    const headers = tableHeaders(sheet); // a table's header cells must be text
+    const keys = Array.from(new Set([...sheet.cells.keys(), ...headers.keys()])).sort((a, b) => a - b);
     const rowSet = new Set<number>(sheet.rows.sizes.keys());
+    for (const r of Object.keys(keep.rows ?? {})) rowSet.add(+r);
     for (const k of keys) rowSet.add(keyRow(k));
     const rowList = Array.from(rowSet).sort((a, b) => a - b);
     x += '<sheetData>';
@@ -1007,28 +1271,36 @@ export function writeXlsx(wb: Workbook): Uint8Array {
       let attrs = ` r="${r + 1}"`;
       if (sz === 0) attrs += ' hidden="1"';
       else if (sz !== undefined) attrs += ` ht="${num(Math.min(sz * 0.75, MAX_ROW_POINTS))}" customHeight="1"`;
+      attrs += rowAttrs(keep.rows?.[r], styleXf);
       let cx = '';
       while (ki < keys.length && keyRow(keys[ki]) < r) ki++;
       while (ki < keys.length && keyRow(keys[ki]) === r) {
         const k = keys[ki++];
-        const cell = sheet.cells.get(k)!;
+        let cell = sheet.cells.get(k) ?? { v: null };
+        const header = headers.get(k);
+        if (header !== undefined && (cell.v !== header || cell.f !== undefined)) cell = { v: header, s: cell.s };
+        if (cell.sp !== undefined && cell.f === undefined && spillInTable(wb, sheet, keyRow(cell.sp), keyCol(cell.sp))) cell = { v: null, s: cell.s }; // comes back by calculating
+        const fixed = totalConstant(sheet, k, cell);
+        if (fixed !== undefined) cell = { v: cell.v, s: cell.s, f: fixed };
         const c = keyCol(k);
         let sAttr = cell.s ? ` s="${styleXf(cell.s)}"` : '';
         const ref = a1(r, c);
         const raw = typeof cell.v === 'number' && !Number.isFinite(cell.v) ? E.NUM : cell.v;
         const v = typeof raw === 'string' ? clipText(raw, MAX_CELL_TEXT) : raw;
         if (cell.f !== undefined) {
-          const sp = wb.spillSize(sheet, r, c);
+          // a table cannot hold a result of several cells in Excel
+          const size = wb.spillSize(sheet, r, c);
+          const sp = spillInTable(wb, sheet, r, c) ? undefined : size;
           const names = rangeNames(wb, sheet);
-          const isArray = !!sp || (!!cell.ast && needsArray(cell.ast, names));
+          const isArray = !!size || (!!cell.ast && needsArray(cell.ast, names));
           const bare = isArray ? null : unwrapSingle(cell.f);
-          const text = escText(addXlfn(bare ?? cell.f, renamedNames));
+          const text = escText(addXlfn(fileSRefs(wb, bare ?? cell.f, sheet, r, c), renamedNames));
           if (isArray) {
             // cm="1" points at the dynamic array record in metadata.xml
             usesArrays.v = true;
             sAttr += ' cm="1"';
           }
-          const fx = isArray ? `<f t="array" ref="${sp ? rectText({ r1: r, c1: c, r2: r + sp.rows - 1, c2: c + sp.cols - 1 }) : ref}">${text}</f>` : `<f>${text}</f>`;
+          const fx = text.length > MAX_FORMULA ? '' : isArray ? `<f t="array" ref="${sp ? rectText({ r1: r, c1: c, r2: r + sp.rows - 1, c2: c + sp.cols - 1 }) : ref}">${text}</f>` : `<f>${text}</f>`;
           if (typeof v === 'number') cx += `<c r="${ref}"${sAttr}>${fx}<v>${num(v)}</v></c>`;
           else if (typeof v === 'string') cx += `<c r="${ref}"${sAttr} t="str">${fx}<v>${escText(v)}</v></c>`;
           else if (typeof v === 'boolean') cx += `<c r="${ref}"${sAttr} t="b">${fx}<v>${v ? 1 : 0}</v></c>`;
@@ -1036,15 +1308,16 @@ export function writeXlsx(wb: Workbook): Uint8Array {
           else cx += `<c r="${ref}"${sAttr}>${fx}</c>`;
         } else if (v === null) cx += `<c r="${ref}"${sAttr}/>`;
         else if (typeof v === 'number') cx += `<c r="${ref}"${sAttr}><v>${num(v)}</v></c>`;
-        else if (typeof v === 'string') cx += `<c r="${ref}"${sAttr} t="s"><v>${sstOf(v)}</v></c>`;
+        else if (typeof v === 'string') cx += `<c r="${ref}"${sAttr} t="s"><v>${sstOf(v, v === raw ? cell.rich : undefined)}</v></c>`;
         else if (typeof v === 'boolean') cx += `<c r="${ref}"${sAttr} t="b"><v>${v ? 1 : 0}</v></c>`;
         else cx += `<c r="${ref}"${sAttr} t="e"><v>${esc(xlsxError(v.code))}</v></c>`;
       }
       x += cx ? `<row${attrs}>${cx}</row>` : `<row${attrs}/>`;
     }
     x += '</sheetData>';
-    if (sheet.filter) x += `<autoFilter ref="${rectText(sheet.filter.rect)}"/>`;
-    const merges = cleanMerges(sheet.merges);
+    x += protectionXml(keep) + filterXml(sheet);
+    // Excel repairs a file with merged cells inside a table
+    const merges = cleanMerges(sheet.merges).filter((m) => !sheet.tables.some((t) => m.r1 <= t.rect.r2 && m.r2 >= t.rect.r1 && m.c1 <= t.rect.c2 && m.c2 >= t.rect.c1));
     if (merges.length) x += `<mergeCells count="${merges.length}">${merges.map((m) => `<mergeCell ref="${rectText(m)}"/>`).join('')}</mergeCells>`;
     let prio = 1;
     for (const rule of sheet.cf) {
@@ -1059,13 +1332,13 @@ export function writeXlsx(wb: Workbook): Uint8Array {
           const f1 = writeCfOperand(rule.v1);
           const f2 = writeCfOperand(rule.v2);
           if (!validCfFormula(f1) || (two && !validCfFormula(f2))) break;
-          body = `<cfRule type="cellIs"${st} priority="${prio++}" operator="${opMap[rule.op ?? '>']}"><formula>${escText(addXlfn(f1, renamedNames))}</formula>${two ? `<formula>${escText(addXlfn(f2, renamedNames))}</formula>` : ''}</cfRule>`;
+          body = `<cfRule type="cellIs"${st} priority="${prio++}" operator="${opMap[rule.op ?? '>']}"><formula>${escText(ruleText(f1, renamedNames))}</formula>${two ? `<formula>${escText(ruleText(f2, renamedNames))}</formula>` : ''}</cfRule>`;
           break;
         }
         case 'formula': {
           const f = (rule.v1 ?? 'FALSE').trim().replace(/^=/, '');
           if (!validCfFormula(f)) break;
-          body = `<cfRule type="expression"${st} priority="${prio++}"><formula>${escText(addXlfn(f, renamedNames))}</formula></cfRule>`;
+          body = `<cfRule type="expression"${st} priority="${prio++}"><formula>${escText(ruleText(f, renamedNames))}</formula></cfRule>`;
           break;
         }
         case 'text': {
@@ -1094,7 +1367,8 @@ export function writeXlsx(wb: Workbook): Uint8Array {
           // Excel needs 2 or 3 colours with a matching number of cfvo points
           const valid = (rule.colors ?? []).map(hex6).filter((c): c is string => !!c);
           const cols = valid.length < 2 ? ['FFF8696B', 'FF63BE7B'] : valid.length > 3 ? [valid[0], valid[valid.length >> 1], valid[valid.length - 1]] : valid;
-          const kinds = cols.length === 3 ? ['<cfvo type="min"/>', '<cfvo type="percentile" val="50"/>', '<cfvo type="max"/>'] : ['<cfvo type="min"/>', '<cfvo type="max"/>'];
+          const own = rule.points?.length === cols.length && rule.points.every((q) => q.type !== 'formula' || validCfFormula((q.val ?? '').replace(/^=/, ''))) ? rule.points : null;
+          const kinds = own ? own.map((q) => `<cfvo type="${q.type}"${q.val !== undefined ? ` val="${esc(q.type === 'formula' ? ruleText(q.val.replace(/^=/, ''), renamedNames) : q.val)}"` : ''}/>`) : cols.length === 3 ? ['<cfvo type="min"/>', '<cfvo type="percentile" val="50"/>', '<cfvo type="max"/>'] : ['<cfvo type="min"/>', '<cfvo type="max"/>'];
           body = `<cfRule type="colorScale" priority="${prio++}"><colorScale>${kinds.join('')}${cols.map((c) => `<color rgb="${c}"/>`).join('')}</colorScale></cfRule>`;
           break;
         }
@@ -1114,12 +1388,13 @@ export function writeXlsx(wb: Workbook): Uint8Array {
       }
       if (body) x += `<conditionalFormatting sqref="${sq}">${body}</conditionalFormatting>`;
     }
-    const extra = sheetExtras(wb, sheet, sheetIdx + 1, vmlBlock, chartNo);
+    const extra = sheetExtras(wb, sheet, sheetIdx + 1, vmlBlock, chartNo, tableNo, (f) => addXlfn(f, renamedNames));
+    tableNo += extra.tables.length;
     vmlBlock += extra.blocks;
     chartNo += extra.charts.length;
     extras.push(extra);
     x += extra.beforeMargins;
-    x += '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>';
+    x += pageXml(keep);
     x += extra.afterMargins;
     x += '</worksheet>';
     sheetXmls.push(x);
@@ -1139,25 +1414,28 @@ export function writeXlsx(wb: Workbook): Uint8Array {
 
   const sstXml =
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' + sstList.length + '" uniqueCount="' + sstList.length + '">' +
-    sstList.map((s) => `<si><t xml:space="preserve">${escText(s)}</t></si>`).join('') + '</sst>';
+    sstList.join('') + '</sst>';
 
   const firstShown = wb.sheets.findIndex((s) => !s.hidden);
-  let wbx = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView' + (firstShown > 0 ? ` firstSheet="${firstShown}" activeTab="${firstShown}"` : '') + '/></bookViews><sheets>';
+  let wbx = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' + (wb.keep.protection ?? '') + '<bookViews><workbookView' + (firstShown > 0 ? ` firstSheet="${firstShown}" activeTab="${firstShown}"` : '') + '/></bookViews><sheets>';
   wb.sheets.forEach((s, i) => {
     wbx += `<sheet name="${esc(s.name)}" sheetId="${i + 1}"${s.hidden ? ' state="hidden"' : ''} r:id="rId${i + 1}"/>`;
   });
   wbx += '</sheets>';
-  if (wb.names.size) {
+  const links = (wb.keep.links ?? []).map((l) => (l.xml ? l : { xml: EMPTY_LINK, rels: '' }));
+  if (links.length) wbx += `<externalReferences>${links.map((_l, i) => `<externalReference r:id="rIdX${i + 1}"/>`).join('')}</externalReferences>`;
+  const nameList = Array.from(wb.names.values()).filter((n) => !(n.name.startsWith('_xlnm.') && n.refers.includes('#REF!')));
+  if (nameList.length) {
     wbx += '<definedNames>';
-    for (const n of wb.names.values()) {
+    for (const n of nameList) {
       const local = n.scope === undefined ? -1 : wb.sheets.findIndex((s) => s.id === n.scope);
       if (n.scope !== undefined && local < 0) continue;
       const scopeAttr = local >= 0 ? ` localSheetId="${local}"` : '';
-      wbx += `<definedName name="${esc(renamedNames.get(n.name.toLowerCase()) ?? n.name)}"${scopeAttr}>${escText(addXlfn(n.refers, renamedNames))}</definedName>`;
+      wbx += `<definedName name="${esc(renamedNames.get(n.name.toLowerCase()) ?? n.name)}"${scopeAttr}${n.hidden ? ' hidden="1"' : ''}>${escText(addXlfn(fileSRefs(wb, n.refers, wb.sheets[Math.max(0, local)], -1, -1), renamedNames))}</definedName>`;
     }
     wbx += '</definedNames>';
   }
-  wbx += '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>';
+  wbx += `<calcPr calcId="191029"${wb.keep.calc ?? ''} fullCalcOnLoad="1"/></workbook>`;
 
   const n = wb.sheets.length;
   let rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">';
@@ -1165,10 +1443,14 @@ export function writeXlsx(wb: Workbook): Uint8Array {
   rels += `<Relationship Id="rId${n + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`;
   rels += `<Relationship Id="rId${n + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`;
   if (usesArrays.v) rels += `<Relationship Id="rId${n + 3}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>`;
+  if (wb.keep.theme) rels += '<Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>';
+  links.forEach((_l, i) => (rels += `<Relationship Id="rIdX${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink${i + 1}.xml"/>`));
   rels += '</Relationships>';
 
   let ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>';
   if (extras.some((e) => e.vmlXml)) ct += '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>';
+  const media = usedMedia(wb);
+  for (const [ext, type] of media.types) ct += `<Default Extension="${esc(ext)}" ContentType="${type}"/>`;
   ct += '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>';
   for (let i = 0; i < n; i++) {
     ct += `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`;
@@ -1176,17 +1458,30 @@ export function writeXlsx(wb: Workbook): Uint8Array {
     if (extras[i].drawingXml) ct += `<Override PartName="/xl/drawings/drawing${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`;
   }
   for (let k = 1; k < chartNo; k++) ct += `<Override PartName="/xl/charts/chart${k}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`;
+  for (let k = 1; k < tableNo; k++) ct += `<Override PartName="/xl/tables/table${k}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`;
+  if (wb.keep.theme) ct += '<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>';
+  links.forEach((_l, i) => (ct += `<Override PartName="/xl/externalLinks/externalLink${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>`));
+  for (const d of wb.keep.docs ?? []) ct += `<Override PartName="/${d.path}" ContentType="${d.content}"/>`;
   if (usesArrays.v) ct += '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>';
   ct += '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>';
 
   const files: Record<string, Uint8Array> = {
     '[Content_Types].xml': strToU8(ct),
-    '_rels/.rels': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+    '_rels/.rels': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' + (wb.keep.docs ?? []).map((d, i) => `<Relationship Id="rId${i + 2}" Type="${esc(d.type)}" Target="${d.path}"/>`).join('') + '</Relationships>'),
     'xl/workbook.xml': strToU8(wbx),
     'xl/_rels/workbook.xml.rels': strToU8(rels),
     'xl/styles.xml': strToU8(styles),
     'xl/sharedStrings.xml': strToU8(sstXml),
   };
+  if (wb.keep.theme) files['xl/theme/theme1.xml'] = strToU8(wb.keep.theme);
+  for (const d of wb.keep.docs ?? []) files[d.path] = strToU8(d.xml);
+  for (const [path, bytes] of media.files) files[path] = bytes;
+  links.forEach((l, i) => {
+    files[`xl/externalLinks/externalLink${i + 1}.xml`] = strToU8(l.xml);
+    if (l.rels) files[`xl/externalLinks/_rels/externalLink${i + 1}.xml.rels`] = strToU8(l.rels);
+  });
+  let tableK = 1;
+  for (const e of extras) for (const t of e.tables) files[`xl/tables/table${tableK++}.xml`] = strToU8(t);
   if (usesArrays.v) files['xl/metadata.xml'] = strToU8(METADATA_XML);
   sheetXmls.forEach((x, i) => (files[`xl/worksheets/sheet${i + 1}.xml`] = strToU8(x)));
   extras.forEach((e, i) => {

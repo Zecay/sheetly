@@ -2,6 +2,8 @@
 // chart types from Excel (bar/column, line, area, pie, doughnut, scatter; 3-D and radar/bubble map to the closest).
 import { MAX_COLS, MAX_ROWS, Rect, colName, parseRect } from './addr';
 import { CHART_COLORS, refText } from './chart';
+import { chartState, standaloneChart } from './keep';
+import { keptDrawings } from './xlsxkeep';
 import { Chart, ChartRef, ChartSeries, ChartType, Sheet, Workbook } from './model';
 import { XNode, child, esc, escText, kids, parseXml } from './xml';
 
@@ -122,19 +124,22 @@ function cellAt(sheet: Sheet, axis: 'col' | 'row', px: number): { i: number; off
 }
 
 /** The drawing part (one anchor per chart) and its relationships. firstChart is the number of this sheet's first chart part. */
-export function drawingParts(sheet: Sheet, firstChart: number): { drawing: string; rels: string } {
-  let anchors = '';
-  let rels = '';
+export function drawingParts(sheet: Sheet, firstChart: number): { drawing: string; rels: string; kept: string[] } {
+  // pictures and shapes from the file go first, so charts stay on top as they are on screen
+  const kept = keptDrawings(sheet, firstChart + sheet.charts.length);
+  let anchors = kept.anchors;
+  let rels = kept.rels;
   sheet.charts.forEach((ch, k) => {
     const x = sheet.cols.top(ch.at.c) + ch.at.dx;
     const y = sheet.rows.top(ch.at.r) + ch.at.dy;
     const from = { c: cellAt(sheet, 'col', x), r: cellAt(sheet, 'row', y) };
     const to = { c: cellAt(sheet, 'col', x + ch.w), r: cellAt(sheet, 'row', y + ch.h) };
     const pos = (p: typeof from) => `<xdr:col>${p.c.i}</xdr:col><xdr:colOff>${p.c.off}</xdr:colOff><xdr:row>${p.r.i}</xdr:row><xdr:rowOff>${p.r.off}</xdr:rowOff>`;
-    anchors += `<xdr:twoCellAnchor editAs="oneCell"><xdr:from>${pos(from)}</xdr:from><xdr:to>${pos(to)}</xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${k + 2}" name="Chart ${k + 1}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="${C_NS}"><c:chart xmlns:c="${C_NS}" r:id="rId${k + 1}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>`;
+    anchors += `<xdr:twoCellAnchor editAs="oneCell"><xdr:from>${pos(from)}</xdr:from><xdr:to>${pos(to)}</xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${kept.nextId + k}" name="Chart ${k + 1}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="${C_NS}"><c:chart xmlns:c="${C_NS}" r:id="rId${k + 1}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>`;
     rels += `<Relationship Id="rId${k + 1}" Type="${R_NS}/chart" Target="../charts/chart${firstChart + k}.xml"/>`;
   });
   return {
+    kept: kept.charts,
     drawing: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="${A_NS}" xmlns:r="${R_NS}">${anchors}</xdr:wsDr>`,
     rels: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels}</Relationships>`,
   };
@@ -249,8 +254,10 @@ export function readSheetCharts(
   const wsDr = parseXml(dxml);
   if (wsDr.tag !== 'wsDr') return;
   const px = (emu: string | undefined) => (parseInt(emu ?? '0', 10) || 0) / EMU;
+  let index = -1;
   for (const an of wsDr.children) {
     if (!/Anchor$/.test(an.tag)) continue;
+    index++;
     const frame = child(an, 'graphicFrame');
     const chartRef = child(child(child(frame, 'graphic'), 'graphicData'), 'chart');
     const rid = chartRef?.attrs['r:id'] ?? chartRef?.attrs.id;
@@ -297,7 +304,10 @@ export function readSheetCharts(
       w = px(ext?.attrs.cx);
       h = px(ext?.attrs.cy);
     }
-    sheet.charts.push({ ...c, id: wb.nextChartId++, at: { r: at.r, c: at.c, dx: Math.round(at.dx), dy: Math.round(at.dy) }, w: Math.max(60, Math.round(w) || 480), h: Math.max(60, Math.round(h) || 288) });
+    const chart: Chart = { ...c, id: wb.nextChartId++, at: { r: at.r, c: at.c, dx: Math.round(at.dx), dy: Math.round(at.dy) }, w: Math.max(60, Math.round(w) || 480), h: Math.max(60, Math.round(h) || 288), anchor: index };
+    chart.raw = standaloneChart(cxml);
+    chart.rawState = chartState(chart);
+    sheet.charts.push(chart);
   }
 }
 

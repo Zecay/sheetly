@@ -99,8 +99,8 @@ describe('typed input', () => {
     expect(parseInput("'123").v).toBe('123');
     expect(parseInput('=A1+1').f).toBe('A1+1');
     expect(parseInput('hello').v).toBe('hello');
-    expect(parseInput('12.5%')).toMatchObject({ v: 0.125, fmt: '0.0%' });
-    expect(parseInput('$1,234.50')).toMatchObject({ v: 1234.5, fmt: '"$"#,##0.00' });
+    expect(parseInput('12.5%')).toMatchObject({ v: 0.125, fmt: '0.00%' });
+    expect(parseInput('$1,234.50')).toMatchObject({ v: 1234.5, fmt: '$#,##0.00_);[Red]($#,##0.00)' });
     expect(parseInput('1,234')).toMatchObject({ v: 1234, fmt: '#,##0' });
     expect(parseInput('3/15/2023')).toMatchObject({ v: 45000, fmt: 'm/d/yyyy' });
     expect(parseInput('1:30 PM')).toMatchObject({ fmt: 'h:mm AM/PM' });

@@ -64,7 +64,7 @@ describe('conditional formatting engine', () => {
     s.cf.push({ id: wb.nextRuleId++, rect: { r1: 0, c1: 0, r2: 6, c2: 0 }, type: 'cell', op: '>', v1: '25', style: { fill: '#ff0000' } });
     expect(cf.evaluate(s, 0, 0)).toBeNull();
     expect(cf.evaluate(s, 2, 0)?.fill).toBe('#ff0000');
-    expect(cf.evaluate(s, 5, 0)).toBeNull();
+    expect(cf.evaluate(s, 5, 0)?.fill).toBe('#ff0000'); // Excel: any text is greater than a number
   });
   it('between, top, duplicates and text', () => {
     const { wb, s, cf } = make();

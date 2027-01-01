@@ -73,7 +73,7 @@ describe('editing bugs', () => {
   it('reads fractions and days without a year', () => {
     const y = new Date().getFullYear();
     const wb = book({ A1: '1 1/2', A2: 'Jan 5', A3: '5-Jan', A4: 'Mar 2024', A5: 'Item 5', A6: '2/30', A7: 'Jan 40' });
-    expect(col(wb, 'A', 7)).toEqual([1.5, ymdToSerial(y, 1, 5), ymdToSerial(y, 1, 5), 45352, 'Item 5', '2/30', 'Jan 40']);
+    expect(col(wb, 'A', 7)).toEqual([1.5, ymdToSerial(y, 1, 5), ymdToSerial(y, 1, 5), 45352, 'Item 5', ymdToSerial(1930, 2, 1), ymdToSerial(1940, 1, 1)]);
     expect(displayText(wb, wb.sheets[0].get(0, 0))).toBe('1 1/2');
   });
   it('replaces without losing hidden decimals, and knows wildcards', () => {

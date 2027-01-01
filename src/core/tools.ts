@@ -216,7 +216,7 @@ export function removeDuplicates(wb: Workbook, sheet: Sheet, rect: Rect, cols: n
         if (from === r) continue;
         for (let c = rect.c1; c <= rect.c2; c++) {
           const cell = from === undefined ? undefined : rows[r - r1][c - rect.c1];
-          wb.setCell(sheet, r, c, cell && { v: cell.v, f: cell.f === undefined ? undefined : shiftFormula(cell.f, r - from, 0), s: cell.s });
+          wb.setCell(sheet, r, c, cell && { v: cell.v, f: cell.f === undefined ? undefined : shiftFormula(cell.f, r - from, 0), s: cell.s, ...(cell.rich ? { rich: cell.rich } : {}) });
         }
       }
     }, true);

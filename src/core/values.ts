@@ -38,6 +38,7 @@ const EPOCH = Date.UTC(1899, 11, 30);
 
 /** Real calendar date -> Excel serial (1 = 1900-01-01; 60 = fake 1900-02-29). */
 export function ymdToSerial(y: number, m: number, d: number): number {
+  if (y === 1900 && m === 2 && d === 29) return 60; // the day Excel believes in
   const ms = Date.UTC(y, m - 1, d);
   const days = Math.round((ms - Date.UTC(1899, 11, 31)) / MS_DAY); // 1900-01-01 -> 1
   return days >= 60 ? days + 1 : days;
@@ -46,6 +47,7 @@ export function ymdToSerial(y: number, m: number, d: number): number {
 export function serialToYmd(serial: number): { y: number; m: number; d: number } {
   let n = Math.floor(serial);
   if (n === 60) return { y: 1900, m: 2, d: 29 };
+  if (n === 0) return { y: 1900, m: 1, d: 0 }; // what an empty cell gives in Excel
   if (n > 60) n -= 1;
   const dt = new Date(Date.UTC(1899, 11, 31) + n * MS_DAY);
   return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
@@ -81,3 +83,37 @@ export function todaySerial(): number {
 
 export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 export const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+const order = new Intl.Collator('en', { sensitivity: 'accent' });
+const base = new Intl.Collator('en', { sensitivity: 'base' });
+const SIGNS = '!#$%&()*,./:;?@[\\]^_`{|}~+<=>'; // in Windows' order, before digits and letters
+const LONG: Record<string, string> = { 'ß': 'ss', 'æ': 'ae', 'Æ': 'AE', 'œ': 'oe', 'Œ': 'OE' };
+/** Text order as Excel has it: case does not count, and "-" and "'" only decide between otherwise equal texts. */
+export function compareText(a: string, b: string): number {
+  if (a === b) return 0;
+  const key = (s: string) => s.replace(/[-']/g, '').replace(/[\u00df\u00e6\u00c6\u0153\u0152]/g, (c) => LONG[c]);
+  const x = key(a);
+  const y = key(b);
+  const c = /[!-/:-@[-`{-~]/.test(x + y) ? compareSigns(x, y) : order.compare(x, y);
+  if (c) return c;
+  const minor = (s: string) => s.replace(/[^-']/g, '').length;
+  const n = minor(a) - minor(b);
+  return n || !minor(a) ? n : a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0;
+}
+function compareSigns(x: string, y: string): number {
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const p = SIGNS.indexOf(x[i]);
+    const q = SIGNS.indexOf(y[i]);
+    const space = Number(y[i] === ' ') - Number(x[i] === ' ');
+    const d = p < 0 && q < 0 ? base.compare(x[i], y[i]) : space || (p < 0 ? 1 : q < 0 ? -1 : p - q);
+    if (d) return d;
+  }
+  return x.length - y.length || order.compare(x, y);
+}
+
+/** Uppercase that keeps the length of the text, so \u00df stays. */
+export const upper = (s: string): string => (s.includes('\u00df') ? s.split('\u00df').map((t) => t.toUpperCase()).join('\u00df') : s.toUpperCase());
+
+/** Characters 128-159 of Windows text, which CHAR and CODE use. */
+export const WIN = '\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178';

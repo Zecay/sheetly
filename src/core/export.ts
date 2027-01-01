@@ -1,12 +1,14 @@
 // Writers for .tsv, .html, .ods (OpenDocument) and .xls (Excel 97-2003, BIFF8). Readers are in import.ts.
 // Files are written from the workbook as it is now.
+import { plainRefs } from './keep';
 import { strToU8, zipSync } from 'fflate';
 import { MAX_COLS, Rect, colName, keyCol, keyRow } from './addr';
 import { writeCSV } from './csv';
 import { Border, Cell, CellStyle, Sheet, Workbook } from './model';
-import { BUILTIN_FORMATS, isDateFormat } from './numfmt';
+import { BUILTIN_FORMATS, isDateFormat, splitSections } from './numfmt';
 import { displayText } from './ops';
 import { tokenize } from './parser';
+import { needsArray } from './eval';
 import { FErr } from './values';
 import { esc } from './xml';
 
@@ -79,7 +81,10 @@ const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 
 const CSS_BORDER: Record<Border['style'], string> = { thin: '1px solid', medium: '2px solid', thick: '3px solid', dashed: '1px dashed', dotted: '1px dotted', double: '3px double', hair: '1px dotted' };
 
-function cssOf(st: CellStyle): string {
+// Office tells thin, medium and thick apart by these widths
+const OFFICE_BORDER: Record<Border['style'], string> = { thin: '.5pt solid', medium: '1pt solid', thick: '1.5pt solid', dashed: '.5pt dashed', dotted: '.5pt dotted', double: '2pt double', hair: '.5pt dotted' };
+
+function cssOf(st: CellStyle, lines = CSS_BORDER): string {
   const p: string[] = [];
   if (st.font) p.push(`font-family:${JSON.stringify(st.font)}`);
   if (st.size) p.push(`font-size:${st.size}pt`);
@@ -93,12 +98,68 @@ function cssOf(st: CellStyle): string {
   if (st.v) p.push(`vertical-align:${st.v}`);
   if (st.wrap) p.push('white-space:pre-wrap');
   if (st.indent) p.push(`padding-left:${3 + st.indent * 9}px`);
-  const side = (name: string, b?: Border) => b && p.push(`border-${name}:${CSS_BORDER[b.style] ?? '1px solid'} ${hex(b.color) ?? '#000'}`);
+  const side = (name: string, b?: Border) => b && p.push(`border-${name}:${lines[b.style] ?? '1px solid'} ${hex(b.color) ?? '#000'}`);
   side('left', st.bl);
   side('right', st.br);
   side('top', st.bt);
   side('bottom', st.bb);
   return p.join(';');
+}
+
+/** A number format in the way Excel writes it into a web page. */
+const msoFormat = (fmt: string) => `"${fmt.replace(/[^A-Za-z0-9 ]/g, (c) => (c === '"' ? '\\0022' : '\\' + c))}"`;
+
+/** Cells as a formatted table for the clipboard, the way Word, Excel and mail programs understand it. */
+export function rangeHTML(wb: Workbook, sheet: Sheet, rect: Rect, rows = Array.from({ length: rect.r2 - rect.r1 + 1 }, (_x, i) => rect.r1 + i)): string {
+  const { starts, covered } = mergeInfo(sheet);
+  const cols = Array.from({ length: rect.c2 - rect.c1 + 1 }, (_x, i) => rect.c1 + i);
+  const styles = new Map<string, string>();
+  const styleFor = (s: number | undefined, v: unknown) => {
+    const auto = typeof v === 'number' ? 'right' : typeof v === 'boolean' || v instanceof FErr ? 'center' : 'left';
+    const key = (s ?? 0) + auto;
+    let css = styles.get(key); // with the closing quote: what follows are attributes
+    if (css === undefined) {
+      const st = wb.styleOf(s);
+      css = cssOf({ ...st, font: st.font ?? wb.baseFont.name, size: st.size ?? wb.baseFont.size, v: st.v ?? 'bottom' }, OFFICE_BORDER);
+      if (!st.wrap) css += ';white-space:nowrap';
+      css += `;padding:0 ${st.indent && st.h === 'right' ? 3 + st.indent * 9 : 3}px 0 ${st.indent && st.h !== 'right' ? 3 + st.indent * 9 : 3}px`;
+      if (st.indent) css += `;mso-char-indent-count:${st.indent}`;
+      if (st.fmt && st.fmt !== 'General') css += `;mso-number-format:${msoFormat(st.fmt)}`;
+      css = `style="${escHtml(css)}"${!st.h && auto !== 'left' ? ` align="${auto}"` : ''}`;
+      styles.set(key, css);
+    }
+    return css;
+  };
+  const pt = (px: number) => `${px * 0.75}pt`;
+  // with this on <html>, Excel takes the exact numbers from x:num and not the rounded ones it sees
+  let t = '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><body><table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse">';
+  for (const c of cols) t += `<col width="${sheet.cols.size(c)}" style="${sheet.hiddenCol(c) ? 'display:none;' : ''}width:${pt(sheet.cols.size(c))}">`;
+  for (const r of rows) {
+    t += `<tr height="${sheet.rows.size(r)}" style="${sheet.hiddenRow(r) ? 'display:none;' : ''}height:${pt(sheet.rows.size(r))}">`;
+    for (const c of cols) {
+      if (covered.has(r + ',' + c)) continue;
+      const cell = sheet.get(r, c);
+      const v = cell?.v;
+      const m = starts.get(r + ',' + c);
+      let a = '';
+      if (m) {
+        const cs = cols.filter((x) => x >= m.c1 && x <= m.c2).length;
+        const rs = rows.filter((x) => x >= m.r1 && x <= m.r2).length;
+        if (cs > 1) a += ` colspan="${cs}"`;
+        if (rs > 1) a += ` rowspan="${rs}"`;
+      }
+      if (typeof v === 'number') a += ` x:num="${v}"`;
+      let css = styleFor(cell?.s, v);
+      // text that looks like a number or a formula stays text in Excel
+      if (typeof v === 'string' && !css.includes('mso-number-format') && /^\s*[-+=@(.$€£\d]/.test(v)) css = css.replace('style="', `style="mso-number-format:'\\@';`);
+      const shown = displayText(wb, cell);
+      // x:str: text for Excel too, and with every space of it
+      if (typeof v === 'string' && !/[\r\n]/.test(v)) a += shown !== v || /^ | $| {2}/.test(v) ? ` x:str="${escHtml(v)}"` : /^\s*['\-+=@(.$€£\d]/.test(v) ? ' x:str' : '';
+      t += `<td${a} ${css}>${escHtml(shown).replace(/ {2}/g, ' &nbsp;').replace(/\r?\n/g, '<br style="mso-data-placement:same-cell">')}</td>`;
+    }
+    t += '</tr>';
+  }
+  return t + '</table></body></html>';
 }
 
 export function writeHTML(wb: Workbook, title: string): string {
@@ -120,10 +181,19 @@ export function writeHTML(wb: Workbook, title: string): string {
     const { r2, c2 } = extent(sheet);
     let t = `<h2>${escHtml(sheet.name)}</h2>\n`;
     if (r2 < 0) {
-      bodies.push(t + '<p class="empty">(empty sheet)</p>');
+      // an empty table, so that the page opens again
+      bodies.push(t + '<table><tr><td></td></tr></table>');
       continue;
     }
     const { starts, covered } = mergeInfo(sheet);
+    // on a very large sheet, only write each row up to its last used cell: one value far down must not write millions of blanks
+    let last: Map<number, number> | null = null;
+    if ((r2 + 1) * (c2 + 1) > 2_000_000) {
+      last = new Map();
+      const upTo = (r: number, c: number) => last!.set(r, Math.max(c, last!.get(r) ?? 0));
+      for (const k of sheet.cells.keys()) upTo(keyRow(k), keyCol(k));
+      for (const m of sheet.merges) for (let r = m.r1; r <= m.r2; r++) upTo(r, m.c2);
+    }
     t += `<table${sheet.showGrid ? ' class="grid"' : ''}><colgroup>`;
     for (let c = 0; c <= c2; c++) if (!sheet.hiddenCol(c)) t += `<col style="width:${sheet.cols.size(c)}px">`;
     t += '</colgroup>\n';
@@ -131,7 +201,8 @@ export function writeHTML(wb: Workbook, title: string): string {
       if (sheet.hiddenRow(r)) continue;
       const hgt = sheet.rows.sizes.get(r);
       let row = hgt !== undefined ? `<tr style="height:${hgt}px">` : '<tr>';
-      for (let c = 0; c <= c2; c++) {
+      const end = last ? last.get(r) ?? 0 : c2;
+      for (let c = 0; c <= end; c++) {
         if (sheet.hiddenCol(c) || covered.has(r + ',' + c)) continue;
         const cell = sheet.get(r, c);
         const m = starts.get(r + ',' + c);
@@ -143,6 +214,7 @@ export function writeHTML(wb: Workbook, title: string): string {
         }
         const cn = classNames.filter(Boolean).join(' ');
         let attrs = cn ? ` class="${cn}"` : '';
+        if (typeof v === 'string' && /^\s*[-+=@(.$€£\d]/.test(v)) attrs += ` style="mso-number-format:'\\@'"`; // Excel would calculate the text
         if (m) {
           let cs = 0;
           let rs = 0;
@@ -158,7 +230,7 @@ export function writeHTML(wb: Workbook, title: string): string {
     bodies.push(t + '</table>');
   }
   const base =
-    'body{font:11pt Calibri,Carlito,"Segoe UI",Arial,sans-serif;margin:24px;color:#000;background:#fff}' +
+    `body{font:${wb.baseFont.size}pt "${wb.baseFont.name.replace(/["\\<>]/g, '')}",` + 'Calibri,Carlito,"Segoe UI",Arial,sans-serif;margin:24px;color:#000;background:#fff}' +
     'h2{font-size:13pt;margin:24px 0 8px}table{border-collapse:collapse;table-layout:fixed}' +
     'td{padding:1px 3px;white-space:pre;overflow:hidden;vertical-align:bottom}' +
     'table.grid td{border:1px solid #d4d4d4}td.n{text-align:right}td.c{text-align:center}.empty{color:#888}';
@@ -278,13 +350,20 @@ function odsDateStyle(fmt: string): { body: string; isDate: boolean } {
   return { body: parts.join(''), isDate };
 }
 
-/** Excel number format -> ODF number/percentage/scientific style. */
-function odsNumberStyle(fmt: string, name: string): string | null {
-  const s = firstSection(fmt);
+const ODS_COLORS: Record<string, string> = { black: '#000000', blue: '#0000ff', cyan: '#00ffff', green: '#00ff00', magenta: '#ff00ff', red: '#ff0000', white: '#ffffff', yellow: '#ffff00' };
+
+/** One section of an Excel number format as the inside of an ODF number style, or null when ODF has nothing for it. */
+function odsSection(s: string): { body: string; percent: boolean } | null {
+  const txt = (t: string) =>
+    t
+      .split(/(\u0001[^])/)
+      .map((x) => (x[0] === '\u0001' ? `<number:fill-character>${esc(x[1])}</number:fill-character>` : x && `<number:text>${esc(x)}</number:text>`))
+      .join('');
   // pull out literal text and the digit pattern
   let before = '';
   let after = '';
   let pattern = '';
+  let color = '';
   let seenDigits = false;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
@@ -294,11 +373,16 @@ function odsNumberStyle(fmt: string, name: string): string | null {
       lit = s.slice(i + 1, j < 0 ? s.length : j);
       i = j < 0 ? s.length : j;
     } else if (ch === '\\') lit = s[++i] ?? '';
-    else if (ch === '_' || ch === '*') {
+    else if (ch === '_') {
       i++;
-      if (ch === '_') lit = ' ';
-    } else if (ch === '[') {
+      lit = ' ';
+    } else if (ch === '*') lit = s[++i] ? '\u0001' + s[i] : '';
+    else if (ch === '[') {
       const j = s.indexOf(']', i);
+      const inner = s.slice(i + 1, j < 0 ? s.length : j);
+      const c = ODS_COLORS[inner.toLowerCase()];
+      if (c) color = `<style:text-properties fo:color="${c}"/>`;
+      if (inner[0] === '$') lit = inner.slice(1).replace(/-[^-]*$/, '');
       i = j < 0 ? s.length : j;
     } else if ('0#?'.includes(ch) || ((ch === ',' || ch === '.') && (seenDigits || /[0#?]/.test(s[i + 1] ?? '')))) {
       pattern += ch;
@@ -308,26 +392,54 @@ function odsNumberStyle(fmt: string, name: string): string | null {
       pattern += ch + s[i + 1];
       i++;
       continue;
-    } else lit = ch;
+    } else if (ch === '@') return null;
+    else lit = ch;
     if (seenDigits) after += lit;
     else before += lit;
   }
-  if (!pattern || s.includes('@') || (before + after).includes('/')) return null; // text and fraction formats: no style
-  const percent = (before + after).includes('%');
+  const percent = /%/.test(s.replace(/"[^"]*"?|\\[^]/g, '')); // one in quotes is only a sign
+  const fraction = /^([^?#0/]*)(?:([#0]) )?([?#0]+)\/(\?+|\d+)$/.exec(s);
+  if (fraction) {
+    const [, pre, whole, top, bottom] = fraction;
+    const under = /^\d+$/.test(bottom) ? `number:denominator-value="${bottom}"` : `number:min-denominator-digits="${bottom.length}"`;
+    return { percent, body: `${color}${txt(pre)}<number:fraction${whole ? ` number:min-integer-digits="${whole === '0' ? 1 : 0}"` : ''} number:min-numerator-digits="${top.length}" ${under}/>` };
+  }
+  if ((before + after).includes('/')) return null;
+  // no digits at all, as in "-"?? for zero
+  if (!/[0#]/.test(pattern)) return { percent, body: color + txt(before + pattern.replace(/\?/g, ' ').replace(/[^ ]/g, '') + after) };
   const sci = /[eE]/.test(pattern);
+  const thousands = /,+$/.exec(pattern)?.[0].length ?? 0; // each comma at the end leaves out three digits
   const [intPart, fracRaw = ''] = pattern.split(/[eE]/)[0].split('.');
   const frac = fracRaw.replace(/[^0#?]/g, '');
   const minInt = (intPart.match(/0/g) ?? []).length;
   const grouping = /[0#?],[0#?]/.test(intPart);
   const minDec = (frac.match(/0/g) ?? []).length;
-  const txt = (t: string) => (t ? `<number:text>${esc(t)}</number:text>` : '');
   let num: string;
   if (sci) {
     const expDigits = (pattern.split(/[eE][+-]?/)[1] ?? '00').length;
     num = `<number:scientific-number number:decimal-places="${frac.length}" number:min-integer-digits="${minInt}" number:min-exponent-digits="${expDigits}"/>`;
-  } else num = `<number:number number:decimal-places="${frac.length}" number:min-decimal-places="${minDec}" number:min-integer-digits="${minInt}"${grouping ? ' number:grouping="true"' : ''}/>`;
-  const tag = percent ? 'number:percentage-style' : 'number:number-style';
-  return `<${tag} style:name="${name}">${txt(before)}${num}${txt(after)}</${tag}>`;
+  } else num = `<number:number number:decimal-places="${frac.length}" number:min-decimal-places="${minDec}" number:min-integer-digits="${minInt}"${grouping ? ' number:grouping="true"' : ''}${thousands ? ` number:display-factor="1${'000'.repeat(thousands)}"` : ''}/>`;
+  return { percent, body: color + txt(before) + num + txt(after) };
+}
+
+/** Excel number format -> ODF number/percentage/scientific style, with the other sections as styles of their own. */
+function odsNumberStyle(fmt: string, name: string): string | null {
+  const secs = splitSections(fmt);
+  const conds = secs.map((s) => /\[([<>=]{1,2})\s*(-?[\d.]+)\]/.exec(s));
+  const parts = secs.slice(0, 3).map(odsSection);
+  const own = parts.every((x) => x) ? parts[parts.length - 1] : parts[0];
+  if (!own || (parts.length === 1 && !/[0#?]/.test(secs[0]))) return null;
+  const tag = parts.some((x) => x?.percent) ? 'number:percentage-style' : 'number:number-style';
+  let out = '';
+  let maps = '';
+  if (own !== parts[0])
+    for (let i = 0; i < parts.length - 1; i++) {
+      const c = conds[i];
+      const when = c ? (c[1] === '<>' ? '!=' : c[1]) + c[2] : i ? '<0' : parts.length === 2 ? '>=0' : '>0';
+      out += `<${tag} style:name="${name}P${i}" style:volatile="true">${parts[i]!.body}</${tag}>`;
+      maps += `<style:map style:condition="value()${esc(when)}" style:apply-style-name="${name}P${i}"/>`;
+    }
+  return `${out}<${tag} style:name="${name}">${own.body}${maps}</${tag}>`;
 }
 
 const ODS_BORDER: Record<Border['style'], string> = { thin: '0.74pt solid', medium: '1.76pt solid', thick: '2.49pt solid', dashed: '0.74pt dashed', dotted: '0.74pt dotted', double: '2.01pt double', hair: '0.26pt solid' };
@@ -341,7 +453,23 @@ export function toOpenFormula(f: string): string | null {
   const toks = tokenize(f, true);
   let out = '';
   let braces = false;
+  const groups: boolean[] = []; // open brackets: true when they only group, as around a union of ranges
+  let last: (typeof toks)[number] | undefined;
+  let gap = false;
   for (const t of toks) {
+    if (t.kind === 'ws') {
+      gap = true;
+      out += t.text;
+      continue;
+    }
+    const before = last;
+    const crossing = gap && before && /^(ref|rparen|name)$/.test(before.kind) && /^(ref|lparen|name|func)$/.test(t.kind);
+    last = t;
+    gap = false;
+    if (crossing) out += '!'; // a space between two ranges: where they cross
+    if (t.kind === 'lparen') groups.push(!before || crossing || !/^(func|name)$/.test(before.kind));
+    else if (t.kind === 'rparen') groups.pop();
+    if (t.kind === 'sref' || t.sheet?.startsWith('[')) return null; // tables and other workbooks
     if (t.kind === 'op' && (t.text === '@' || t.text === '#')) return null; // no such thing in OpenFormula
     switch (t.kind) {
       case 'bad':
@@ -360,7 +488,7 @@ export function toOpenFormula(f: string): string | null {
         out += t.text.toUpperCase() + '()';
         break;
       case 'comma':
-        out += braces && f[t.start] === ';' ? '|' : ';';
+        out += braces ? (f[t.start] === ';' ? '|' : ';') : groups[groups.length - 1] ? '~' : ';';
         break;
       case 'lbrace':
       case 'rbrace':
@@ -375,7 +503,7 @@ export function toOpenFormula(f: string): string | null {
 }
 
 function isoDate(serial: number): string {
-  return new Date(serialMs(serial)).toISOString().replace(/\.\d+Z$|Z$/, '');
+  return new Date(serialMs(serial)).toISOString().replace(/\.000Z$|Z$/, '');
 }
 function isoDuration(serial: number): string {
   const totalS = Math.round(serial * 86400 * 1000) / 1000;
@@ -383,34 +511,40 @@ function isoDuration(serial: number): string {
   const a = Math.abs(totalS);
   const h = Math.floor(a / 3600);
   const m = Math.floor((a % 3600) / 60);
-  const s = +(a % 60).toFixed(3);
+  const s = (a % 60).toFixed(3).replace(/\.000$/, ''); // three decimals or none: Excel reads .2 as 2 milliseconds
   return `${neg ? '-' : ''}PT${h}H${m}M${s}S`;
 }
 
 export function writeOds(wb: Workbook): Uint8Array {
   const dataStyles: string[] = [];
-  const dataStyleOf = new Map<string, { name: string; kind: 'date' | 'time' | 'number' | 'percent' } | null>();
+  const dataStyleOf = new Map<string, { name: string; kind: 'date' | 'time' | 'number' | 'percent' | 'text' } | null>();
   const dataStyle = (fmt: string | undefined) => {
-    if (!fmt || fmt === 'General' || fmt === '@') return null;
+    if (!fmt || fmt === 'General') return null;
     if (dataStyleOf.has(fmt)) return dataStyleOf.get(fmt)!;
     const name = 'N' + (dataStyles.length + 1);
-    let res: { name: string; kind: 'date' | 'time' | 'number' | 'percent' } | null = null;
-    if (isDateFormat(fmt)) {
+    let res: { name: string; kind: 'date' | 'time' | 'number' | 'percent' | 'text' } | null = null;
+    if (fmt === '@') {
+      dataStyles.push(`<number:text-style style:name="${name}"><number:text-content/></number:text-style>`);
+      res = { name, kind: 'text' };
+    } else if (isDateFormat(fmt)) {
       const { body, isDate } = odsDateStyle(fmt);
       const tag = isDate ? 'number:date-style' : 'number:time-style';
-      dataStyles.push(`<${tag} style:name="${name}"${isDate ? '' : ' number:truncate-on-overflow="false"'}>${body}</${tag}>`);
+      dataStyles.push(`<${tag} style:name="${name}"${!isDate && /\[h+\]/i.test(fmt) ? ' number:truncate-on-overflow="false"' : ''}>${body}</${tag}>`);
       res = { name, kind: isDate ? 'date' : 'time' };
     } else {
       const x = odsNumberStyle(fmt, name);
       if (x) {
         dataStyles.push(x);
-        res = { name, kind: x.startsWith('<number:percentage') ? 'percent' : 'number' };
+        res = { name, kind: x.includes('<number:percentage') ? 'percent' : 'number' };
       }
     }
     dataStyleOf.set(fmt, res);
     return res;
   };
 
+  // Excel reads fonts by the names declared here
+  const fontNames = new Set<string>([wb.baseFont.name]);
+  const font = (name: string) => (fontNames.add(name), name);
   const cellStyles: string[] = [];
   const cellStyleOf = new Map<number, string>();
   const cellStyle = (si: number | undefined): string => {
@@ -435,7 +569,7 @@ export function writeOds(wb: Workbook): Uint8Array {
       paraProps.push(`fo:text-align="${{ left: 'start', center: 'center', right: 'end', justify: 'justify' }[st.h]}"`);
     }
     if (st.indent) paraProps.push(`fo:margin-left="${(st.indent * 0.125).toFixed(3)}in"`);
-    if (st.font) textProps.push(`fo:font-family="${esc(st.font)}"`);
+    if (st.font) textProps.push(`style:font-name="${esc(font(st.font))}" fo:font-family="${esc(st.font)}"`);
     if (st.size) textProps.push(`fo:font-size="${st.size}pt"`);
     if (st.bold) textProps.push('fo:font-weight="bold"');
     if (st.italic) textProps.push('fo:font-style="italic"');
@@ -477,7 +611,7 @@ export function writeOds(wb: Workbook): Uint8Array {
 
   const tables: string[] = [];
   for (const sheet of wb.sheets) {
-    let t = `<table:table table:name="${esc(sheet.name)}">`;
+    let t = `<table:table table:name="${esc(sheet.name)}"${sheet.hidden || sheet.tabColor ? ` table:style-name="ta${wb.sheets.indexOf(sheet)}"` : ''}>`;
     const { r2, c2: usedC2 } = extent(sheet);
     // columns
     let colEnd = usedC2;
@@ -525,7 +659,7 @@ export function writeOds(wb: Workbook): Uint8Array {
       if (gap) t += emptyRow(gap);
       gap = 0;
       let attrs = '';
-      if (size === 0) attrs = ' table:visibility="collapse"';
+      if (size === 0) attrs = ` table:style-name="${rowStyle(sheet.rows.def)}" table:visibility="collapse"`;
       else if (size !== undefined) attrs = ` table:style-name="${rowStyle(size)}"`;
       const items = new Map<number, Cell | null>();
       for (const [cc, cell] of cells ?? []) items.set(cc, cell);
@@ -555,14 +689,15 @@ export function writeOds(wb: Workbook): Uint8Array {
     'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' +
     'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' +
     'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" ' +
-    'xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"';
+    'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"';
+  const faces = `<office:font-face-decls>${Array.from(fontNames, (n) => `<style:font-face style:name="${esc(n)}" svg:font-family="${esc(n)}"/>`).join('')}</office:font-face-decls>`;
   const content =
-    `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${NS} office:version="1.3">` +
-    `<office:automatic-styles>${sizeStyles.join('')}${dataStyles.join('')}${cellStyles.join('')}</office:automatic-styles>` +
-    `<office:body><office:spreadsheet>${tables.join('')}</office:spreadsheet></office:body></office:document-content>`;
+    `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${NS} office:version="1.3">${faces}` +
+    `<office:automatic-styles>${wb.sheets.map((x, i) => (x.hidden || x.tabColor ? `<style:style style:name="ta${i}" style:family="table"><style:table-properties table:display="${!x.hidden}"${hex(x.tabColor) ? ` table:tab-color="${hex(x.tabColor)}"` : ''}/></style:style>` : '')).join('')}${sizeStyles.join('')}${dataStyles.join('')}${cellStyles.join('')}</office:automatic-styles>` +
+    `<office:body><office:spreadsheet><table:calculation-settings table:case-sensitive="false" table:automatic-find-labels="false" table:use-regular-expressions="false" table:use-wildcards="true"/>${tables.join('')}${odsNames(wb)}</office:spreadsheet></office:body></office:document-content>`;
   const styles =
-    `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles ${NS} office:version="1.3"><office:styles>` +
-    '<style:default-style style:family="table-cell"><style:text-properties fo:font-family="Calibri" fo:font-size="11pt"/></style:default-style>' +
+    `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles ${NS} office:version="1.3">${faces}<office:styles>` +
+    '<style:default-style style:family="table-cell"><style:text-properties style:font-name="' + esc(wb.baseFont.name) + '" fo:font-family="' + esc(wb.baseFont.name) + '" fo:font-size="' + wb.baseFont.size + 'pt"/></style:default-style>' +
     '</office:styles></office:document-styles>';
   const meta = `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-meta ${NS} office:version="1.3"><office:meta><meta:generator>Sheetly</meta:generator></office:meta></office:document-meta>`;
   const manifest =
@@ -585,10 +720,20 @@ export function writeOds(wb: Workbook): Uint8Array {
   );
 }
 
+function odsNames(wb: Workbook): string {
+  let out = '';
+  for (const d of wb.names.values()) {
+    if (d.hidden) continue;
+    const of = toOpenFormula(d.refers.replace(/^=/, ''));
+    if (of) out += `<table:named-expression table:name="${esc(d.name)}" table:expression="${esc(of)}" table:base-cell-address="$${esc(odsSheetName(wb.sheets[0].name))}.$A$1"/>`;
+  }
+  return out && `<table:named-expressions>${out}</table:named-expressions>`;
+}
+
 function odsText(s: string): string {
   return s
     .split(/\r?\n/)
-    .map((line) => `<text:p>${esc(line).replace(/ {2,}/g, (m) => ' ' + `<text:s text:c="${m.length - 1}"/>`)}</text:p>`)
+    .map((line) => `<text:p>${esc(line).replace(/^ +| {2,}/g, (m, at: number) => (at ? ' ' : '') + (at && m.length < 2 ? '' : `<text:s text:c="${at ? m.length - 1 : m.length}"/>`))}</text:p>`)
     .join('');
 }
 
@@ -607,22 +752,27 @@ function odsCell(
   if (sn) a += ` table:style-name="${sn}"`;
   if (merge) a += ` table:number-columns-spanned="${merge.c2 - merge.c1 + 1}" table:number-rows-spanned="${merge.r2 - merge.r1 + 1}"`;
   if (cell.f !== undefined) {
-    const of = toOpenFormula(cell.f);
+    const of = toOpenFormula(plainRefs(wb, cell.f, sheet, r, c));
     if (of) a += ` table:formula="${esc(of)}"`;
-    const sp = of && wb.spillSize(sheet, r, c);
+    const names = (name: string) => {
+      const d = wb.getName(name, sheet);
+      return d ? wb.nameAst(d) : null;
+    };
+    const sp = of && (wb.spillSize(sheet, r, c) ?? (cell.ast && needsArray(cell.ast, names) ? { rows: 1, cols: 1 } : undefined));
     if (sp) a += ` table:number-matrix-columns-spanned="${sp.cols}" table:number-matrix-rows-spanned="${sp.rows}"`;
   }
   const v = cell.v;
   const shown = displayText(wb, cell);
+  const inCalendar = typeof v === 'number' && v >= 0 && v < 2958466; // up to the year 9999
   if (v === null) return `<table:table-cell${a}/>`;
   if (typeof v === 'number' && Number.isFinite(v)) {
     const ds = dataStyle(wb.styleOf(cell.s).fmt);
-    if (ds?.kind === 'date') a += ` office:value-type="date" office:date-value="${isoDate(v)}"`;
-    else if (ds?.kind === 'time') a += ` office:value-type="time" office:time-value="${isoDuration(v)}"`;
+    if (ds?.kind === 'date' && inCalendar) a += ` office:value-type="date" office:date-value="${isoDate(v)}"`;
+    else if (ds?.kind === 'time' && v >= 0 && v < 1e9) a += ` office:value-type="time" office:time-value="${isoDuration(v)}"`;
     else if (ds?.kind === 'percent') a += ` office:value-type="percentage" office:value="${v}"`;
     else a += ` office:value-type="float" office:value="${v}"`;
   } else if (typeof v === 'boolean') a += ` office:value-type="boolean" office:boolean-value="${v}"`;
-  else a += ' office:value-type="string"';
+  else a += ' office:value-type="string"' + (typeof v === 'string' && shown !== v && !/[\r\n]/.test(v) ? ` office:string-value="${esc(v)}"` : '');
   return `<table:table-cell${a}>${odsText(shown)}</table:table-cell>`;
 }
 
@@ -726,7 +876,7 @@ export function writeXls(wb: Workbook): Uint8Array {
   const fonts: { key: string; size: number; bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: number; name: string }[] = [];
   const fontIdx = new Map<string, number>();
   const fontOf = (st: CellStyle): number => {
-    const f = { size: st.size ?? 11, bold: !!st.bold, italic: !!st.italic, underline: !!st.underline, strike: !!st.strike, color: colorIdx(st.color) ?? 0x7fff, name: (st.font ?? 'Calibri').slice(0, 255) };
+    const f = { size: st.size ?? wb.baseFont.size, bold: !!st.bold, italic: !!st.italic, underline: !!st.underline, strike: !!st.strike, color: colorIdx(st.color) ?? 0x7fff, name: (st.font ?? wb.baseFont.name).slice(0, 255) };
     const key = JSON.stringify(f);
     let i = fontIdx.get(key);
     if (i === undefined) {
@@ -866,8 +1016,10 @@ export function writeXls(wb: Workbook): Uint8Array {
       }
     }
     // view: grid lines, first sheet selected
+    const frozen = sheet.freezeRows > 0 || sheet.freezeCols > 0;
+    const firstShown = Math.max(0, wb.sheets.findIndex((x) => !x.hidden));
     rec(out, 0x023e, (b) => {
-      b.u16(0x04 | 0x10 | 0x20 | 0x80 | (sheet.showGrid ? 0x02 : 0) | (si === 0 ? 0x0600 : 0));
+      b.u16(0x04 | 0x10 | 0x20 | 0x80 | (sheet.showGrid ? 0x02 : 0) | (frozen ? 0x0108 : 0) | (si === firstShown ? 0x0600 : 0));
       b.u16(0);
       b.u16(0);
       b.u32(64);
@@ -875,6 +1027,14 @@ export function writeXls(wb: Workbook): Uint8Array {
       b.u16(0);
       b.u32(0);
     });
+    if (frozen)
+      rec(out, 0x0041, (b) => {
+        b.u16(sheet.freezeCols);
+        b.u16(sheet.freezeRows);
+        b.u16(sheet.freezeRows);
+        b.u16(sheet.freezeCols);
+        b.u16(sheet.freezeRows ? (sheet.freezeCols ? 0 : 2) : 1);
+      });
     // merged cells, at most 1026 per record
     const merges = sheet.merges.filter((m) => m.r1 < XLS_MAX_ROWS && m.c1 < XLS_MAX_COLS && (m.r1 !== m.r2 || m.c1 !== m.c2));
     for (let k = 0; k < merges.length; k += 1026) {
@@ -910,7 +1070,7 @@ export function writeXls(wb: Workbook): Uint8Array {
     b.u16(0x3a98);
     b.u16(0x2328);
     b.u16(0x0038);
-    b.u16(0);
+    b.u16(Math.max(0, wb.sheets.findIndex((x) => !x.hidden)));
     b.u16(0);
     b.u16(1);
     b.u16(600);
@@ -962,7 +1122,7 @@ export function writeXls(wb: Workbook): Uint8Array {
     g.u16(6 + 2 + name.length * 2);
     sheetPosAt.push(g.len);
     g.u32(0); // patched below
-    g.u8(0);
+    g.u8(sheet.hidden ? 1 : 0);
     g.u8(0);
     g.u8(name.length);
     g.u8(1);

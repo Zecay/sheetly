@@ -8,6 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "fuzz": "node tests/fuzz/run.mjs",
+    "fuzz:ui": "node tests/fuzz/clicker.mjs",
     "tauri": "tauri",
     "build:web": "tsc --noEmit && vite build --mode web",
     "preview:web": "vite preview --outDir dist-web"

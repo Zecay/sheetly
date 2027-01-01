@@ -44,7 +44,7 @@ If you received the bare `sheetly.exe` instead, just double-click it (same Smart
   Arrays spill like in current Excel (FILTER, SORT, UNIQUE, SEQUENCE, `A1#`).
   Typing `=` shows an autocomplete list with argument hints, and references are colour-coded while you edit.
   Only the cells affected by a change are recalculated.
-- **Editing**: undo/redo (200 steps), copy / cut / paste (also to and from other programs as tab-separated text),
+- **Editing**: undo/redo (200 steps), copy / cut / paste (tables keep their formatting to and from Excel and Word),
   fill handle (copies, adjusts references, continues 1,2,3 / Mon,Tue / Jan,Feb / Item 1, Item 2),
   insert and delete rows and columns with formulas updated, Find & Replace, sort, AutoFilter, notes, links.
 - **Data tools**: data validation with dropdown lists, Remove Duplicates, Text to Columns, Goal Seek.
@@ -58,6 +58,9 @@ If you received the bare `sheetly.exe` instead, just double-click it (same Smart
 - **Files**: open and save `.xlsx`, `.csv`, `.tsv`, `.ods`, `.xls` (Excel 97-2003), `.html` and Sheetly's own
   `.sheetly`. Formulas in `.xls` files open as their results. Multiple sheets (add, rename, delete,
   reorder, colour, hide), recent files, autosave recovery every minute, print or save as PDF.
+- **File safety**: tables, protection, page setup, pictures, sparklines and other things Sheetly cannot edit stay in your
+  `.xlsx` files. Macros and PivotTables cannot be kept, and Sheetly warns you before saving over them.
+- **Compatibility**: compared with desktop Excel on more than 35,000 questions, and with Word. [What works and what gets lost](COMPATIBILITY.md).
 - **Polish**: zoom 10–400 % (also Ctrl + mouse wheel), right-click menus, tooltips on ribbon buttons, Excel-style
   keyboard shortcuts, dark mode (View tab).
 
@@ -71,6 +74,9 @@ on Debian/Ubuntu); on macOS, the Xcode command line tools. `.github/workflows/bu
 ```powershell
 npm install
 npm test                # formula engine, file formats and editing tests
+npm run fuzz            # random edits, saves and undos in the engine, to find bugs
+npm run fuzz:ui         # random clicks and typing in hidden browser pages (needs Chrome or Edge)
+                        # add "-- phone=1" for touch, "-- checks=1" for fixed touch and recovery checks
 npm run tauri build     # produces the installer and the exe
 ```
 
@@ -87,4 +93,4 @@ The release profile uses `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `
   recalculation, number formats, editing operations, `.xlsx` / `.csv` / native readers and writers, conditional formats.
 - `src/ui/` – canvas grid, cell editor, ribbon, dialogs, file menu, printing.
 - `src-tauri/` – the Rust shell: a window plus a few commands for reading and writing files and opening web links.
-- `tests/` – unit tests (`npm test`).
+- `tests/` – unit tests (`npm test`) and random testers (`tests/fuzz/`).

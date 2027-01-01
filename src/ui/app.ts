@@ -9,12 +9,13 @@ import { changeDecimals, FMT_ACCOUNTING, FMT_CURRENCY, FMT_PERCENT } from '../co
 import {
   parseTSV,
   ClipData, FormulaError, PasteMode, SortKey, applyFilter, applyInput, applyStyle, clearFilter, clearRange, copyRange, currentRegion, deleteCols, deleteRows,
-  deleteSheet, displayText, duplicateSheet, eachCell, fillRange, hasSheetExtras, insertCols, insertRows, moveExtras, moveRange, moveSheet, pasteClip, pasteText, removeFilter, renameSheet, sortRange,
+  deleteSheet, displayText, duplicateSheet, eachCell, fillRange, hasSheetExtras, insertCols, insertRows, moveExtras, moveRange, moveSheet, pasteClip, pasteTable, pasteText, removeFilter, renameSheet, sortRange,
 } from '../core/ops';
 import { fromJSON, toJSON } from '../core/serialize';
 import { readXlsx, writeXlsx } from '../core/xlsx';
-import { readHTML, readOds, readTSV, readXls } from '../core/import';
-import { EXPORT_FORMATS, ExportKind, XLS_MAX_COLS, XLS_MAX_ROWS, writeHTML, writeOds, writeTSV, writeXls } from '../core/export';
+import { clipTable, readHTML, readOds, readTSV, readXls } from '../core/import';
+import { saveLosses, unseen } from '../core/keep';
+import { EXPORT_FORMATS, ExportKind, XLS_MAX_COLS, XLS_MAX_ROWS, rangeHTML, writeHTML, writeOds, writeTSV, writeXls } from '../core/export';
 import { FErr, todaySerial, nowSerial } from '../core/values';
 import { Grid, GridHost } from './grid';
 import { Look, applyCss, clone, gridTheme, isDark, loadImage, loadLook, mix, palette, preset, saveLook } from './theme';
@@ -272,7 +273,10 @@ export class App implements GridHost {
   fillDone(src: Rect, dir: 'down' | 'up' | 'right' | 'left', count: number): void {
     let dst: Rect | null = null;
     this.wb.transact('Fill', () => {
-      dst = fillRange(this.wb, this.sheet, src, dir, count);
+      const tall = dir === 'down' || dir === 'up';
+      const used = tall ? { ...src, c2: Math.max(src.c1, Math.min(src.c2, this.sheet.maxCol)) } : { ...src, r2: Math.max(src.r1, Math.min(src.r2, this.sheet.maxRow)) };
+      if (this.tooLarge([tall ? { ...used, r1: 0, r2: count - 1 } : { ...used, c1: 0, c2: count - 1 }], 500_000, 'Filling')) return;
+      dst = fillRange(this.wb, this.sheet, used, dir, count);
     });
     if (dst) {
       const d: Rect = dst;
@@ -297,7 +301,7 @@ export class App implements GridHost {
     dlg.showFilterPanel(this, col, anchor);
   }
   definedNames(): string[] {
-    return Array.from(this.wb.names.values()).map((n) => n.name);
+    return this.wb.shownNames().map((n) => n.name);
   }
   clipboardRect(): { sheet: Sheet; rect: Rect } | null {
     return this.clip ? { sheet: this.clip.sheet, rect: this.clip.data.rect } : null;
@@ -341,8 +345,8 @@ export class App implements GridHost {
   }
   editorFont(r: number, c: number): { css: string } {
     const st = this.wb.styleOf(this.sheet.get(r, c)?.s);
-    const px = (st.size ?? 11) * (4 / 3) * this.grid.zoom;
-    return { css: `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px ${st.font ? `"${st.font}", ` : ''}Calibri, Carlito, "Segoe UI", "Helvetica Neue", "Liberation Sans", Arial, sans-serif` };
+    const px = (st.size ?? this.wb.baseFont.size) * (4 / 3) * this.grid.zoom;
+    return { css: `${st.italic ? 'italic ' : ''}${st.bold ? 'bold ' : ''}${px}px "${st.font ?? this.wb.baseFont.name}", Calibri, Carlito, "Segoe UI", "Helvetica Neue", "Liberation Sans", Arial, sans-serif` };
   }
   editorText(r: number, c: number): string {
     const cell = this.sheet.get(r, c);
@@ -377,7 +381,7 @@ export class App implements GridHost {
     });
     namebox.addEventListener('focus', () => namebox.select());
     document.getElementById('namebox-arrow')!.addEventListener('click', (e) => {
-      const names = Array.from(this.wb.names.values());
+      const names = this.wb.shownNames();
       const items: MenuItem[] = names.length
         ? names.map((n) => ({ label: n.name, cmd: () => this.goToText(n.name) }))
         : [{ label: '(no names defined)', disabled: true }];
@@ -457,7 +461,7 @@ export class App implements GridHost {
     if (document.querySelector('.dlg-backdrop:not(.modeless)')) return;
     e.preventDefault();
     const text = e.clipboardData?.getData('text/plain') ?? '';
-    this.doPaste(text, 'all');
+    this.doPaste(text, 'all', e.clipboardData?.getData('text/html') ?? '');
   }
 
   // ------------------------------------------------------------------ keyboard
@@ -644,7 +648,7 @@ export class App implements GridHost {
     const rg = this.grid.range;
     // a defined name that exactly matches the selection wins
     const sel = this.sheet.name + '!' + rectAbs(rg);
-    for (const n of this.wb.names.values()) {
+    for (const n of this.wb.shownNames()) {
       if (n.refers.replace(/'/g, '').toLowerCase() === sel.replace(/'/g, '').toLowerCase()) name = n.name;
     }
     if (document.activeElement !== this.el.namebox) this.el.namebox.value = name;
@@ -767,7 +771,7 @@ export class App implements GridHost {
     await win.onCloseRequested(async (ev) => {
       ev.preventDefault();
       if (await this.confirmDiscard()) {
-        await fs.dataDelete('recovery.json');
+        await fs.dataDelete(await fs.recoveryName());
         await win.destroy();
       }
     });
@@ -997,6 +1001,7 @@ export class App implements GridHost {
       if (!u) return null;
       rect.r2 = Math.min(rect.r2, u.r2);
       rect.c2 = Math.min(rect.c2, u.c2);
+      if (this.tooLarge([rect], 3_000_000, cut ? 'Cutting' : 'Copying')) return null;
     }
     const data = copyRange(this.wb, this.sheet, rect, cut);
     this.clip = { data, wb: this.wb, sheet: this.sheet, text: data.tsv };
@@ -1005,16 +1010,10 @@ export class App implements GridHost {
   }
 
   private clipHtml(d: ClipData): string {
+    if (d.rows * d.cols <= 200_000) return rangeHTML(this.wb, this.sheet, d.rect, d.at);
+    // very large: only the texts
     const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    let html = '<table>';
-    const lines = parseTSV(d.tsv);
-    for (let r = 0; r < d.rows; r++) {
-      html += '<tr>';
-      const cells = lines[r] ?? [];
-      for (let c = 0; c < d.cols; c++) html += `<td>${esc(cells[c] ?? '').replace(/\n/g, '<br>')}</td>`;
-      html += '</tr>';
-    }
-    return html + '</table>';
+    return `<table>${parseTSV(d.tsv).map((row) => `<tr>${row.map((t) => `<td>${esc(t).replace(/\n/g, '<br>')}</td>`).join('')}</tr>`).join('')}</table>`;
   }
 
   async copyToSystem(cut: boolean): Promise<void> {
@@ -1029,15 +1028,21 @@ export class App implements GridHost {
 
   async pasteFromSystem(mode: PasteMode): Promise<void> {
     let text: string | null = null;
+    let html = '';
+    try {
+      for (const item of (await navigator.clipboard.read?.()) ?? []) if (item.types.includes('text/html')) html = await (await item.getType('text/html')).text();
+    } catch {
+      /* only plain text then */
+    }
     try {
       text = await navigator.clipboard.readText();
     } catch {
       text = null;
     }
-    this.doPaste(text, mode);
+    this.doPaste(text, mode, html);
   }
 
-  doPaste(text: string | null, mode: PasteMode): void {
+  doPaste(text: string | null, mode: PasteMode, html = ''): void {
     const sheet = this.sheet;
     const rect = this.grid.range;
     const norm = (s: string) => s.replace(/\r\n/g, '\n').replace(/\n$/, '');
@@ -1078,9 +1083,15 @@ export class App implements GridHost {
           });
         }
       } else if (text !== null) {
-        this.wb.transact('Paste', () => {
-          dst = pasteText(this.wb, sheet, r, c, text);
-        });
+        const table = html ? clipTable(html, text) : null;
+        this.wb.transact(
+          'Paste',
+          () => {
+            if (table) dst = pasteTable(this.wb, sheet, r, c, table.wb, table.rect, mode);
+            else dst = pasteText(this.wb, sheet, r, c, text);
+          },
+          !!table?.wb.sheets[0].merges.length,
+        );
       }
     } catch (e) {
       void messageBox('Sheetly', 'The paste could not be completed: ' + (e as Error).message);
@@ -1156,8 +1167,11 @@ export class App implements GridHost {
       }
       case 'fill': {
         const dir = arg as 'down' | 'right' | 'up' | 'left';
+        // nothing to copy beyond the last used row or column, so whole rows, columns and sheets stay small
+        const tall = dir === 'down' || dir === 'up';
+        const rg = tall ? { ...rect, c2: Math.max(rect.c1, Math.min(rect.c2, sheet.maxCol)) } : { ...rect, r2: Math.max(rect.r1, Math.min(rect.r2, sheet.maxRow)) };
+        if (this.tooLarge([rg], 500_000, 'Filling')) return;
         wb.transact('Fill', () => {
-          const rg = rect;
           if (dir === 'down' && rg.r2 > rg.r1) fillRange(wb, sheet, { ...rg, r2: rg.r1 }, 'down', rg.r2 - rg.r1, 'copy');
           else if (dir === 'right' && rg.c2 > rg.c1) fillRange(wb, sheet, { ...rg, c2: rg.c1 }, 'right', rg.c2 - rg.c1, 'copy');
           else if (dir === 'up' && rg.r2 > rg.r1) fillRange(wb, sheet, { ...rg, r1: rg.r2 }, 'up', rg.r2 - rg.r1, 'copy');
@@ -1169,8 +1183,10 @@ export class App implements GridHost {
       }
       case 'fillSeries': {
         const dir = (rect.r2 > rect.r1 ? 'down' : 'right') as 'down' | 'right';
+        const rg = { ...rect, c2: Math.max(rect.c1, Math.min(rect.c2, sheet.maxCol)) };
+        if (this.tooLarge([rg], 500_000, 'Filling')) return;
         wb.transact('Fill series', () => {
-          if (dir === 'down') fillRange(wb, sheet, { ...rect, r2: rect.r1 + 1 > rect.r2 ? rect.r1 : rect.r1 + 1 }, 'down', rect.r2 - rect.r1 - 1);
+          if (dir === 'down') fillRange(wb, sheet, { ...rg, r2: rect.r1 + 1 > rect.r2 ? rect.r1 : rect.r1 + 1 }, 'down', rect.r2 - rect.r1 - 1);
         });
         return;
       }
@@ -1194,16 +1210,16 @@ export class App implements GridHost {
       case 'italic': return toggle('italic');
       case 'underline': return toggle('underline');
       case 'strike': return toggle('strike');
-      case 'font': return this.formatSelection({ font: (arg as string) === 'Calibri' ? null : (arg as string) });
-      case 'size': return this.formatSelection({ size: arg === 11 ? null : (arg as number) });
+      case 'font': return this.formatSelection({ font: (arg as string) === wb.baseFont.name ? null : (arg as string) });
+      case 'size': return this.formatSelection({ size: arg === wb.baseFont.size ? null : (arg as number) });
       case 'sizeInc':
       case 'sizeDec': {
-        const cur = this.activeStyle().size ?? 11;
+        const cur = this.activeStyle().size ?? wb.baseFont.size;
         const steps = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
         let n = cur;
         if (cmd === 'sizeInc') n = steps.find((s) => s > cur) ?? cur + 2;
         else n = [...steps].reverse().find((s) => s < cur) ?? Math.max(1, cur - 1);
-        return this.formatSelection({ size: n === 11 ? null : n });
+        return this.formatSelection({ size: n === wb.baseFont.size ? null : n });
       }
       case 'fontColor': return this.formatSelection({ color: (arg as string | null) ?? null });
       case 'fillColor': return this.formatSelection({ fill: (arg as string | null) ?? null });
@@ -1492,7 +1508,7 @@ export class App implements GridHost {
       const put = (line: number, axis: number, cell: Cell | undefined) => {
         const r = horiz ? line : axis;
         const c = horiz ? axis : line;
-        const nc = cell ? { v: cell.v, f: cell.f, s: cell.s } : undefined;
+        const nc = cell ? { v: cell.v, f: cell.f, s: cell.s, ...(cell.rich ? { rich: cell.rich } : {}), ...(cell.last !== undefined ? { last: cell.last } : {}) } : undefined;
         if (!nc && !sheet.get(r, c)) return;
         wb.setCell(sheet, r, c, nc);
       };
@@ -1674,15 +1690,15 @@ export class App implements GridHost {
     const has = (r: number, c: number) => typeof sheet.get(r, c)?.v === 'number';
     const single = rg.r1 === rg.r2 && rg.c1 === rg.c2;
     if (!single) {
-      // sum each column below the selection (or each row to the right when only one column is selected)
+      // sum each column below the selection, or a single row to its right, like Excel
       wb.transact('AutoSum', () => {
-        if (rg.c2 > rg.c1 || rg.r2 - rg.r1 === 0) {
-          for (let c = rg.c1; c <= rg.c2; c++) {
+        if (rg.r2 > rg.r1) {
+          for (let c = rg.c1; c <= Math.min(rg.c2, Math.max(rg.c1, sheet.maxCol)); c++) {
             const target = rg.r2 + 1;
             if (target < MAX_ROWS) applyInput(wb, sheet, target, c, `=${fn}(${a1(rg.r1, c)}:${a1(rg.r2, c)})`);
           }
         } else {
-          for (let r = rg.r1; r <= rg.r2; r++) applyInput(wb, sheet, r, rg.c2 + 1, `=${fn}(${a1(r, rg.c1)}:${a1(r, rg.c2)})`);
+          if (rg.c2 + 1 < MAX_COLS) applyInput(wb, sheet, rg.r1, rg.c2 + 1, `=${fn}(${a1(rg.r1, rg.c1)}:${a1(rg.r1, rg.c2)})`);
         }
       });
       return;
@@ -1834,6 +1850,7 @@ export class App implements GridHost {
     wb.onChange = () => this.onWorkbookChange();
     this.clip = null;
     this.painter = null;
+    this.lossyOk = null;
     this.changeCount = 0;
     this.autosavedCount = 0;
     Object.assign(this.doc, { path: null, name: 'Book1', dirty: false, kind: 'xlsx' as DocKind }, doc);
@@ -1849,7 +1866,7 @@ export class App implements GridHost {
     if (!(await this.confirmDiscard())) return;
     this.untitledCount++;
     this.loadWorkbook(new Workbook(), { name: `Book${this.untitledCount}` });
-    await fs.dataDelete('recovery.json');
+    await fs.dataDelete(await fs.recoveryName());
   }
 
   async openDialog(): Promise<void> {
@@ -1868,9 +1885,11 @@ export class App implements GridHost {
       const { wb, kind, active } = this.parseFile(bytes, e);
       fs.pushRecent(path);
       this.loadWorkbook(wb, { path, name: fs.baseName(path).replace(/\.[^.]+$/, ''), kind, dirty: false }, active);
-      if (kind !== 'xlsx' && kind !== 'sheetly') this.doc.path = e === 'csv' ? path : null;
+      // Save writes back only what the file's name says it is: an .xlsm holding an .xlsx would not open in Excel
+      if (kind === 'xlsx' ? e !== 'xlsx' : kind !== 'sheetly' && e !== 'csv') this.doc.path = null;
       this.doc.name = fs.baseName(path);
       this.updateTitle();
+      this.tellUnseen();
     } catch (err) {
       fs.removeRecent(path);
       await messageBox('Sheetly', `Sorry, Sheetly couldn't open ${fs.baseName(path)}.\n\n${(err as Error).message ?? err}`);
@@ -1882,9 +1901,18 @@ export class App implements GridHost {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const { wb, kind, active } = this.parseFile(bytes, fs.ext(file.name));
       this.loadWorkbook(wb, { path: null, name: file.name, kind }, active);
+      this.tellUnseen();
     } catch (err) {
       await messageBox('Sheetly', `Sorry, Sheetly couldn't open ${file.name}.\n\n${(err as Error).message ?? err}`);
     }
+  }
+
+  /** Say so when a file has things that are kept but not on screen, so nobody thinks they are gone. */
+  private tellUnseen(): void {
+    const list = unseen(this.wb);
+    if (!list.length) return;
+    const all = list.length > 1 ? `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}` : list[0];
+    toast(`This file has ${all} that Sheetly can't show. They stay in the file when you save it.`);
   }
 
   private parseFile(bytes: Uint8Array, e: string): { wb: Workbook; kind: DocKind; active: number } {
@@ -1923,7 +1951,9 @@ export class App implements GridHost {
       const e = fs.ext(path);
       const alias: Record<string, DocKind> = { txt: 'csv', tab: 'tsv', htm: 'html' };
       const kind: DocKind = isKind(e) ? e : alias[e] ?? 'xlsx';
-      if (!(await this.confirmFormat(kind, 'Save', path))) return false;
+      const go = await this.confirmFormat(kind, 'Save', path);
+      if (go === 'saveAs') return await this.saveAs('xlsx');
+      if (!go) return false;
       await fs.writeBytes(path, this.encode(kind));
       this.doc.path = path;
       this.doc.name = fs.baseName(path);
@@ -1931,7 +1961,7 @@ export class App implements GridHost {
       this.doc.dirty = false;
       this.autosavedCount = this.changeCount;
       fs.pushRecent(path);
-      await fs.dataDelete('recovery.json');
+      await fs.dataDelete(await fs.recoveryName());
       this.updateTitle();
       toast((fs.savesInPlace ? 'Saved ' : 'Downloaded ') + this.doc.name);
       return true;
@@ -1955,29 +1985,31 @@ export class App implements GridHost {
     }
   }
 
-  private lossyOk: string | null = null;
-  /** Warn when the format cannot hold the whole workbook. Saving to the same file again does not ask twice. */
-  private async confirmFormat(kind: DocKind, verb: 'Save' | 'Export', path?: string): Promise<boolean> {
-    const ask = async (msg: string) => (await messageBox('Sheetly', msg + `\n\nDo you want to continue?`, [verb, 'Cancel'])) === verb;
+  private lossyOk: { key: string; items: string[] } | null = null;
+  /** Warn when saving would lose something. Saving to the same file again asks only about what is new. */
+  private async confirmFormat(kind: DocKind, verb: 'Save' | 'Export', path?: string): Promise<boolean | 'saveAs'> {
     const key = `${kind}|${path ?? ''}`;
-    if (path && this.lossyOk === key) return true;
-    if ((kind === 'csv' || kind === 'tsv') && this.wb.sheets.length > 1) {
-      if (!(await ask('The selected file type does not support workbooks that contain multiple sheets.\n\nOnly the active sheet will be saved.'))) return false;
-    }
+    const known = path && this.lossyOk?.key === key ? this.lossyOk.items : [];
+    const items = saveLosses(this.wb, kind, this.sheet);
     if (kind === 'xls') {
       const big = this.wb.sheets.some((s) => {
         const u = s.usedRect();
         return !!u && (u.r2 >= XLS_MAX_ROWS || u.c2 >= XLS_MAX_COLS);
       });
-      if (big && !(await ask(`Excel 97-2003 files hold at most ${XLS_MAX_ROWS.toLocaleString()} rows and ${XLS_MAX_COLS} columns.\n\nData outside that area will be left out.`))) return false;
+      if (big) items.unshift(`Data after row ${XLS_MAX_ROWS.toLocaleString()} or column ${XLS_MAX_COLS}`);
     }
-    if ((kind === 'xls' || kind === 'html') && this.wb.allFormulaCells() > 0) {
-      if (!(await ask(`${kind === 'xls' ? 'Excel 97-2003' : 'Web Page'} files made by Sheetly keep the results of formulas, not the formulas themselves.\n\nKeep a copy as an Excel Workbook (.xlsx) if you want to edit the formulas later.`))) return false;
+    const fresh = items.filter((x) => !known.includes(x));
+    if (fresh.length) {
+      const full = kind === 'xlsx' || kind === 'sheetly';
+      const over = !!path && path === this.doc.path;
+      const why = !full ? `A .${kind} file can't hold everything in this workbook.` : over ? 'This file has things that Sheetly cannot keep. Saving over it removes them for good.' : 'Sheetly cannot keep everything from the file you opened.';
+      const tip = !full ? '\n\nKeep a copy as an Excel Workbook (.xlsx) if you need these.' : over ? '\n\nUse Save As to keep the original file.' : '';
+      const other = full && over;
+      const r = await messageBox('Sheetly', `${why}\n\nThis will be lost or changed:\n${fresh.map((x) => '• ' + x).join('\n')}${tip}`, other ? ['Save As', verb, 'Cancel'] : [verb, 'Cancel']);
+      if (r === 'Save As') return 'saveAs';
+      if (r !== verb) return false;
     }
-    if (['csv', 'tsv', 'html', 'ods', 'xls'].includes(kind) && this.wb.sheets.some((s) => s.charts.length)) {
-      if (!(await ask('Charts can only be saved in Excel Workbook (.xlsx) and Sheetly (.sheetly) files.\n\nThis file will not include them.'))) return false;
-    }
-    if (path) this.lossyOk = key;
+    if (path) this.lossyOk = { key, items };
     return true;
   }
 
@@ -1985,7 +2017,7 @@ export class App implements GridHost {
   async exportAs(kind: ExportKind): Promise<boolean> {
     const info = EXPORT_FORMATS[kind];
     if (this.grid.editor.active) this.grid.commitEdit('none');
-    if (!(await this.confirmFormat(kind, 'Export'))) return false;
+    if ((await this.confirmFormat(kind, 'Export')) !== true) return false;
     const base = this.doc.name.replace(/\.[^.]+$/, '');
     let path = await fs.pickSave(`${base}.${kind}`, [{ name: info.name, extensions: [kind] }]);
     if (!path) return false;
@@ -2006,34 +2038,44 @@ export class App implements GridHost {
     const count = this.changeCount;
     try {
       const json = toJSON(this.wb, this.wb.sheets.indexOf(this.sheet));
-      await fs.dataWrite('recovery.json', JSON.stringify({ path: this.doc.path, name: this.doc.name, kind: this.doc.kind, time: Date.now(), book: json }));
+      await fs.dataWrite(await fs.recoveryName(), JSON.stringify({ path: this.doc.path, name: this.doc.name, kind: this.doc.kind, time: Date.now(), book: json }));
       this.autosavedCount = count; // only after the write succeeded
     } catch {
       /* best effort; retried on the next tick */
     }
   }
 
-  /** Offers to recover an autosave. Returns true when the user recovered it. */
+  /** Offers the autosaves that crashed windows left. Returns true when the user recovered one. */
   private async checkRecovery(): Promise<boolean> {
-    const raw = await fs.dataRead('recovery.json');
-    if (!raw) return false;
-    try {
-      const rec = JSON.parse(raw) as { path: string | null; name: string; kind: DocKind; time: number; book: string };
-      const when = new Date(rec.time).toLocaleString();
-      const r = await messageBox('Document Recovery', `Sheetly found unsaved changes to "${rec.name}" from ${when}.\n\nDo you want to recover them?`, ['Recover', 'Discard']);
-      if (r === 'Recover') {
-        const { wb, active } = fromJSON(rec.book);
-        this.loadWorkbook(wb, { path: rec.path, name: rec.name, kind: rec.kind, dirty: true }, active);
-        return true;
-      }
-      await fs.dataDelete('recovery.json');
-    } catch {
-      // keep the unreadable file for inspection instead of deleting it
+    const own = await fs.recoveryName();
+    for (const name of await fs.recoveryLeft()) {
+      if (name === own && name !== 'recovery.json') continue;
+      if (!(await fs.recoveryClaim(name))) continue;
+      const raw = await fs.dataRead(name);
+      if (!raw) continue;
       try {
-        await fs.dataWrite('recovery.bad.json', raw);
-        await fs.dataDelete('recovery.json');
+        const rec = JSON.parse(raw) as { path: string | null; name: string; kind: DocKind; time: number; book: string };
+        const when = new Date(rec.time).toLocaleString();
+        const r = await messageBox('Document Recovery', `Sheetly found unsaved changes to "${rec.name}" from ${when}.\n\nDo you want to recover them?`, ['Recover', 'Discard']);
+        if (r === 'Recover') {
+          const { wb, active } = fromJSON(rec.book);
+          this.loadWorkbook(wb, { path: rec.path, name: rec.name, kind: rec.kind, dirty: true }, active);
+          // from here on it is this window's own copy
+          if (name !== own) {
+            await fs.dataWrite(own, raw);
+            await fs.dataDelete(name);
+          }
+          return true;
+        }
+        await fs.dataDelete(name);
       } catch {
-        /* ignore */
+        // keep the unreadable file for inspection instead of deleting it
+        try {
+          await fs.dataWrite('recovery.bad.json', raw);
+          await fs.dataDelete(name);
+        } catch {
+          /* ignore */
+        }
       }
     }
     return false;

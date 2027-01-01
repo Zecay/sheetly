@@ -15,6 +15,78 @@ fn is_sheet(p: &str) -> bool {
     [".xlsx", ".csv", ".sheetly", ".ods", ".xls", ".tsv"].iter().any(|e| l.ends_with(e))
 }
 
+/// Every window of Sheetly is its own process with its own recovery file, recovery-<id>.json. Next to it is a
+/// lock file that stays locked while that process lives, so a crashed window's file can be told from one in use.
+#[derive(Default)]
+struct Recovery {
+    own: Mutex<Option<String>>,
+    locks: Mutex<Vec<std::fs::File>>,
+}
+
+fn lock_name(json: &str) -> String {
+    format!("{}.lock", json.trim_end_matches(".json"))
+}
+
+fn take_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    f.try_lock().ok()?;
+    Some(f)
+}
+
+/// The name of this window's recovery file.
+#[tauri::command]
+fn recovery_own(app: tauri::AppHandle, state: tauri::State<'_, Recovery>) -> Result<String, String> {
+    let mut own = state.own.lock().map_err(|e| e.to_string())?;
+    if let Some(n) = own.as_ref() {
+        return Ok(n.clone());
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = format!("recovery-{}-{}.json", ms, std::process::id());
+    let lock = take_lock(&data_file(&app, &lock_name(&name))?).ok_or("no lock")?;
+    state.locks.lock().map_err(|e| e.to_string())?.push(lock);
+    *own = Some(name.clone());
+    Ok(name)
+}
+
+/// Recovery files of windows that are gone, newest first.
+#[tauri::command]
+fn recovery_left(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let dir = data_file(&app, "x")?.with_file_name("");
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let age = e.metadata().ok().and_then(|m| m.modified().ok());
+        if name == "recovery.json" {
+            found.push((age, name)); // from an older version
+        } else if name.starts_with("recovery-") && name.ends_with(".json") {
+            let lock = dir.join(lock_name(&name));
+            if !lock.exists() || take_lock(&lock).is_some() {
+                found.push((age, name));
+            }
+        } else if name.starts_with("recovery-") && name.ends_with(".lock") {
+            // left by a crash that had nothing to recover
+            let old = age.and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 60);
+            let json = format!("{}.json", name.trim_end_matches(".lock"));
+            if old && !dir.join(json).exists() && take_lock(&e.path()).is_some() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    Ok(found.into_iter().map(|(_, n)| n).collect())
+}
+
+/// Take over a file from recovery_left, so that two windows never offer the same one.
+#[tauri::command]
+fn recovery_claim(app: tauri::AppHandle, state: tauri::State<'_, Recovery>, name: String) -> Result<bool, String> {
+    let json = data_file(&app, &name)?;
+    let Some(lock) = take_lock(&data_file(&app, &lock_name(&name))?) else {
+        return Ok(false);
+    };
+    state.locks.lock().map_err(|e| e.to_string())?.push(lock);
+    Ok(json.exists())
+}
+
 fn data_file(app: &tauri::AppHandle, name: &str) -> Result<PathBuf, String> {
     // Only plain file names are allowed in the app data folder.
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -98,6 +170,10 @@ fn data_write(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result
 #[tauri::command]
 fn data_delete(app: tauri::AppHandle, name: String) -> Result<(), String> {
     let p = data_file(&app, &name)?;
+    let own = app.state::<Recovery>().own.lock().ok().and_then(|o| o.clone());
+    if name.starts_with("recovery") && own.as_deref() != Some(name.as_str()) {
+        let _ = std::fs::remove_file(p.with_file_name(lock_name(&name)));
+    }
     if p.exists() {
         std::fs::remove_file(p).map_err(|e| e.to_string())?;
     }
@@ -172,12 +248,24 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(PendingOpen::default())
+        .manage(Recovery::default())
         .invoke_handler(tauri::generate_handler![
-            read_file, write_file, data_read, data_write, data_delete, data_exists, path_exists, cli_file, open_url
+            read_file, write_file, data_read, data_write, data_delete, data_exists, path_exists, cli_file, open_url,
+            recovery_own, recovery_left, recovery_claim
         ])
         .build(tauri::generate_context!())
         .expect("error while running Sheetly");
     app.run(|_handle, _event| {
+        if let tauri::RunEvent::Exit = _event {
+            let r = _handle.state::<Recovery>();
+            let own = r.own.lock().ok().and_then(|mut o| o.take());
+            if let (Some(name), Ok(mut locks)) = (own, r.locks.lock()) {
+                locks.clear();
+                if let Ok(p) = data_file(_handle, &lock_name(&name)) {
+                    let _ = std::fs::remove_file(p);
+                }
+            };
+        }
         // macOS delivers "open this file" as an event, at launch or while running. Keep the path for
         // cli_file and tell the page; it asks cli_file, so the file is opened once even if both happen.
         #[cfg(target_os = "macos")]
