@@ -1736,6 +1736,10 @@ export class App implements GridHost {
   private freeze(kind: string): void {
     const s = this.sheet;
     const { r, c } = this.grid.active;
+    if (kind === 'both' && !this.grid.freezeFits(r, c)) {
+      void messageBox('Sheetly', 'The frozen rows and columns would fill the whole window, with no room left to scroll. Select a cell closer to A1 and try again.');
+      return;
+    }
     this.wb.transact('Freeze panes', () => {
       if (kind === 'none') {
         s.freezeRows = 0;

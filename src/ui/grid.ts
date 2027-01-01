@@ -369,6 +369,11 @@ export class Grid {
   private viewH(): number {
     return Math.max(0, this.H - this.hh - this.fH);
   }
+  /** Is there still room to scroll when everything above and left of this cell is frozen? */
+  freezeFits(r: number, c: number): boolean {
+    const s = this.sheet;
+    return this.hh + (s.rows.top(r) + 20) * this.zoom < this.H && this.hw + (s.cols.top(c) + 20) * this.zoom < this.W;
+  }
   private maxScrollX(): number {
     const s = this.sheet;
     return Math.max(0, s.cols.total(MAX_COLS) - s.cols.top(this.fc) - this.viewW() / this.zoom);
@@ -571,9 +576,11 @@ export class Grid {
   private listCols(): { frozen: Seg[]; scroll: Seg[] } {
     const s = this.sheet;
     const frozen: Seg[] = [];
-    for (let c = 0; c < this.fc; c++) {
+    let fx = this.hw;
+    for (let c = 0; c < this.fc && fx < this.W; c++) {
       const w = this.colW(c);
-      if (w > 0) frozen.push({ i: c, p: this.colX(c), s: w });
+      if (w > 0) frozen.push({ i: c, p: fx, s: w });
+      fx += w;
     }
     const scroll: Seg[] = [];
     const start = Math.max(this.fc, s.cols.at(s.cols.top(this.fc) + s.scrollX, MAX_COLS));
@@ -588,9 +595,11 @@ export class Grid {
   private listRows(): { frozen: Seg[]; scroll: Seg[] } {
     const s = this.sheet;
     const frozen: Seg[] = [];
-    for (let r = 0; r < this.fr; r++) {
+    let fy = this.hh;
+    for (let r = 0; r < this.fr && fy < this.H; r++) {
       const h = this.rowH(r);
-      if (h > 0) frozen.push({ i: r, p: this.rowY(r), s: h });
+      if (h > 0) frozen.push({ i: r, p: fy, s: h });
+      fy += h;
     }
     const scroll: Seg[] = [];
     const start = Math.max(this.fr, s.rows.at(s.rows.top(this.fr) + s.scrollY, MAX_ROWS));

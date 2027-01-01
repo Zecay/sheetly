@@ -46,6 +46,7 @@ Fixed:
 - Copying a filtered list leaves out the hidden rows, as in Excel.
 - Text that starts with `=` stays text when it is copied to Excel.
 - Formulas whose result would be enormous, such as `=A:A*2:3` or `=VSTACK(A:A,2:3)`, give an error and no longer crash Sheetly.
+- Freeze Panes on a cell far down the sheet no longer hangs Sheetly. It asks for a cell closer to A1 when the frozen part would fill the window.
 - Text no longer shows in the font of the workbook that was open before.
 - Found with new random testers that click, type and edit by themselves:
   - Sheetly no longer freezes when you fill, AutoSum, format, sort, filter, copy or paste whole columns or a whole sheet, or when you save a sheet with a value in a far corner. Fills and copies that are too large show a message.
