@@ -1,0 +1,55 @@
+# Builds the browser version of Sheetly for each published release and attaches it as sheetly-web.json.
+# zecay.dev/sheetly/ looks for that file every few minutes and shows the new version by itself.
+# By hand: Actions > Browser version > Run workflow, with the tag of the release.
+name: Browser version
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release, like v0.3.0-alpha
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      - run: npm run build:web
+
+      - name: Put all files into one
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path"), files = {};
+            for (const e of fs.readdirSync("dist-web", { recursive: true, withFileTypes: true })) {
+              if (!e.isFile()) continue;
+              const f = path.join(e.parentPath, e.name);
+              files[path.relative("dist-web", f).split(path.sep).join("/")] = fs.readFileSync(f).toString("base64");
+            }
+            if (!files["index.html"]) throw new Error("dist-web has no index.html");
+            fs.writeFileSync("sheetly-web.json", JSON.stringify({ tag: process.env.TAG, files }));
+            console.log(Object.keys(files).join("\n"));
+          '
+
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" sheetly-web.json --clobber --repo "$GITHUB_REPOSITORY"
