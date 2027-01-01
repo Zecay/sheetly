@@ -80,7 +80,7 @@ describe('the same answers as Excel', () => {
     const wb = new Workbook();
     const s = wb.sheets[0];
     wb.transact('data', () => read('functions-data.json').forEach((row: string[], r: number) => row.forEach((t, i) => t !== '' && applyInput(wb, s, r, i, t))));
-    for (const line of readFileSync(DIR + 'functions.txt', 'utf8').split('\n')) {
+    for (const line of readFileSync(DIR + 'functions.txt', 'utf8').split(/\r?\n/)) {
       const [f, excel] = line.split('\t');
       if (!f || excel === 'refused') continue; // Sheetly may take formulas that Excel does not
       if (excel === 'e#SPILL!' || f === 'ROW()') continue; // came from where the question stood, in the middle of others
